@@ -44,8 +44,18 @@ java/com/yuesf/grader/
   Diag.java           诊断快照，写到「下载/grader-diag.txt」
 res/                  图标与字符串
 AndroidManifest.xml
+docs/                 功能清单与设计方案
 build.sh              纯命令行构建脚本（aapt2 → javac → d8 → zipalign → apksigner）
 ```
+
+## 文档
+
+产品功能清单与设计方案在 `docs/` 目录：
+
+- `docs/拍照阅卷-功能清单.xlsx` —— 当前有效的功能清单（业务功能 / 技术功能 / 业务技术映射 / 本期不做）
+- `docs/功能清单.md` —— 上表的只读视图，GitHub 上可直接阅读
+- `docs/拍照阅卷-需求基线V1.0.docx`、`docs/拍照阅卷-今日方案整理V1.0.docx`、`docs/拍照阅卷-功能逻辑V1.0.docx` —— 过程稿，已被清单取代
+- 详见 `docs/README.md`，其中列了四条铁律和「文档 vs 代码现状」的差异表
 
 ## 模型配置
 
