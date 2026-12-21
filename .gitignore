@@ -1,0 +1,25 @@
+# 构建产物
+build/
+*.apk
+*.apk.idsig
+*.dex
+*.class
+
+# 签名文件（绝不入库）
+keys/
+*.jks
+*.keystore
+*.p12
+
+# 运行时数据 / 日志
+net.log
+config.json
+config_backup.json
+grader-diag.txt
+
+# 一次性补丁脚本
+patch_*.py
+
+# 系统
+.DS_Store
+Thumbs.db
