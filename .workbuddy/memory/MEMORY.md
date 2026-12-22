@@ -1,0 +1,37 @@
+# 拍照阅卷 App —— 项目长期笔记
+
+原生 Android（Java、零三方依赖、minSdk 24 / targetSdk 34，包名 `com.yuesf.grader`）。
+构建：`./build.ps1`（Windows）/ `./build.sh`（Mac）→ `拍照阅卷-v0.8.0.apk`；单测：`./test/run-tests.sh`。
+
+## 已定型的产品决策（不要反复推翻）
+
+- **只有一个批改档次**（2026-12-22 哥拍板）。原「极速/均衡/标准」三档已删干净。
+  固定管线：**分带并行识别 → 本地确定性验算优先 → 一次请求同时求解判分 → 批量裁决 → 解答题过程判分**。
+  `Store.gradeMode()` 固定返回 `"single"`；老配置里的 `gradeMode/gradeModeV2` 已移出 `CFG_KEYS`，自动失效。
+- **识别引擎可切云端 / 端侧**（`Store.recognizer()` = cloud | device）。
+  端侧只承担**识别**，求解、判分、解析仍走云端。
+- MiniMax 系 **temperature 全系固定为 1**，传 0 会被拒；`reasoning_effort=none` 被 M3.1-Flash 拒（400）。
+  要求结果确定的环节只能靠「本地验算 + `ResultCache` 整卷缓存」。
+- 识别必须**切条并行**（`Model.RECOGNIZE_BANDS = 3`）：整页一次识别在大图上要 60~120s 会超时；
+  **并发不能超过 3**，服务端超了返回 529。
+
+## 端侧模型：结论已定（2026-12-22 真机实测）
+
+> **通道通、代码通，卡在密钥。**
+
+- 手机本机 MCP 服务在跑（`http://127.0.0.1:8765/mcp`），**App 以第三方身份直连是通的**（拿到 401 = 请求真的到了服务）。
+- 障碍只有一个：Bearer 密钥必须由阶跃以 **`com.yuesf.grader` + 本项目签名证书**签发；
+  云端 ACL（`caller_app` 表）**fail-closed**，签名对不上直接 `REASON_SIGNATURE_MISMATCH`。
+  拿 WorkBuddy 的密钥给 grader 用会被拒 → **需要哥去跟阶跃谈**。
+- 端侧授权 SDK **没有公开分发渠道**（只查到阶跃开放平台的云端 API）→ 已绕开 SDK 依赖，
+  改成「设置页人工粘贴 Bearer 密钥」。
+- 两个必踩的坑：① Android 默认禁明文，`127.0.0.1` 也被拦 → 需要 `res/xml/network_security_config.xml`
+  只对回环放行明文；② MCP 路径多一个斜杠就 404（`/mcp/` → 404，必须 `/mcp`）。
+
+## 工程约定
+
+- `build.ps1` / `build.sh` / `test/run-tests.sh` 都**显式列举源文件**，新增 `.java` 必须三处同时登记。
+- android.jar 里的 `org.json` 是 stub：单测要把真实 `json.jar` 合并进 android.jar，运行时 json.jar 排前面。
+- adb 无线调试：`test/adb-run.sh` 把 kill-server→start-server→mdns→connect→操作放进同一 bash 进程；
+  端口每次重开都会变，mDNS 扫不到时用全端口扫描找 adbd（发 `CNXN` 探针）。
+- 交互控件用 `uiautomator dump` 取 text+bounds 定位；Canvas 自绘的按钮（如「解析」）dump 不到，只能截图算坐标。
