@@ -20,9 +20,13 @@
 > **通道通、代码通，卡在密钥。**
 
 - 手机本机 MCP 服务在跑（`http://127.0.0.1:8765/mcp`），**App 以第三方身份直连是通的**（拿到 401 = 请求真的到了服务）。
-- 障碍只有一个：Bearer 密钥必须由阶跃以 **`com.yuesf.grader` + 本项目签名证书**签发；
-  云端 ACL（`caller_app` 表）**fail-closed**，签名对不上直接 `REASON_SIGNATURE_MISMATCH`。
-  拿 WorkBuddy 的密钥给 grader 用会被拒 → **需要哥去跟阶跃谈**。
+- 障碍只有一个：Bearer 密钥必须由阶跃为 `com.yuesf.grader` 签发（签发入口只覆盖已装的 Agent，grader 未必在内）→ **需要哥去跟阶跃谈**。
+- **别走「伪造签名证书」这条路**（2026-12-22 已判定为死路，见交接文档 §15）：
+  ① Android 比对公钥指纹，公钥由私钥唯一决定，阶跃私钥拿不到；
+  ② `signature|privileged` 双重门禁 + 同名包装不上；
+  ③ **最根本**：8765 认的是 `api key + 设备账号登录态`，**从头到尾没提证书** ——
+     伪造签名换不出 Bearer。
+- 「verify 按 package+cert 放行」是**推断**（从 18791 外推），未实测；`verify` 端点公网可达但参数结构未破。
 - 端侧授权 SDK **没有公开分发渠道**（只查到阶跃开放平台的云端 API）→ 已绕开 SDK 依赖，
   改成「设置页人工粘贴 Bearer 密钥」。
 - 两个必踩的坑：① Android 默认禁明文，`127.0.0.1` 也被拦 → 需要 `res/xml/network_security_config.xml`

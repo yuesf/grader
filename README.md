@@ -61,7 +61,7 @@ App 以第三方身份直连这个服务，调 `image` 工具做识别，输出�
 | 手机本地 MCP 服务 | **在跑**，App 能直连（`initialize` 返回 401 = 请求真的到了服务） |
 | 明文流量 | 已放行回环地址（`res/xml/network_security_config.xml`，只对 127.0.0.1 / localhost 开明文） |
 | Bearer 密钥 | **拿不到**：密钥由「手机 AI 空间 → 连接外部 Agent → 扫码」签发，且绑定「包名 + 签名证书 md5 + 设备账号」 |
-| 阶跃云端 ACL | fail-closed：`caller_app` 表按 package + cert 放行，`REASON_SIGNATURE_MISMATCH` 会直接拒 |
+| 阶跃云端 ACL | 8765 认的是「一把 Bearer + 设备账号登录态」；18791 能力路由另有包名+证书规则，**两者是两套独立鉴权** |
 
 也就是说：**通道和代码都通了，卡在密钥**。密钥必须以 `com.yuesf.grader` + 本项目证书签发才有用，
 拿 WorkBuddy 的密钥会被云端按签名不匹配拒掉。设置页里有「测试端侧通道」按钮，会如实报出
