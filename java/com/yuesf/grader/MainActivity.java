@@ -387,29 +387,30 @@ public class MainActivity extends Activity implements Overlay.Listener {
         }
         body.addView(c);
 
-        // 批改模式：快速更省更快，标准求解更稳
-        final boolean fast = db.fastMode();
+        // 批改模式：极速（一次视觉调用，目标 3~5 秒）/ 均衡 / 标准（最稳）
+        final String mode = db.gradeMode();
         LinearLayout mc = card();
         mc.addView(tv("批改模式", 15, C_TXT, true));
         LinearLayout mrow = new LinearLayout(this);
         mrow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams mp0 = new LinearLayout.LayoutParams(0, -2, 1f);
-        mp0.rightMargin = dp(8);
-        mp0.topMargin = dp(8);
-        TextView bStd = button("标准", !fast ? C_BRAND : 0, !fast ? Color.WHITE : C_TXT, !fast);
-        bStd.setLayoutParams(mp0);
-        bStd.setOnClickListener(v -> { db.setGradeMode("standard"); render(); });
-        TextView bFast = button("快速", fast ? C_BRAND : 0, fast ? Color.WHITE : C_TXT, fast);
-        LinearLayout.LayoutParams mp1 = new LinearLayout.LayoutParams(0, -2, 1f);
-        mp1.topMargin = dp(8);
-        bFast.setLayoutParams(mp1);
-        bFast.setOnClickListener(v -> { db.setGradeMode("fast"); render(); });
-        mrow.addView(bStd);
-        mrow.addView(bFast);
+        final String[][] opts = {{"ultra", "极速"}, {"fast", "均衡"}, {"standard", "标准"}};
+        for (int i = 0; i < opts.length; i++) {
+            final String key = opts[i][0];
+            boolean on = key.equals(mode);
+            TextView b = button(opts[i][1], on ? C_BRAND : 0, on ? Color.WHITE : C_TXT, on);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
+            lp.topMargin = dp(8);
+            if (i < opts.length - 1) lp.rightMargin = dp(8);
+            b.setLayoutParams(lp);
+            b.setOnClickListener(v -> { db.setGradeMode(key); render(); });
+            mrow.addView(b);
+        }
         mc.addView(mrow);
-        TextView mh = tv(fast
-                ? "当前：快速 —— 求解和判分合并成一次请求，更快、更省 token；拿不准的卷子可切「标准」。"
-                : "当前：标准 —— 独立求解后再判分，两步更稳；想更快更省可切「快速」。", 11, C_SUB, false);
+        String desc;
+        if ("ultra".equals(mode)) desc = "当前：极速 —— 只用识图模型，读图、求解、判分一次完成（分 3 条并行），目标 3~5 秒、最省 token；识图模型建议选 Flash 类。题干在点「解析」时再按图读取。";
+        else if ("fast".equals(mode)) desc = "当前：均衡 —— 先识别全部题目，再把求解和判分合并成一次请求。";
+        else desc = "当前：标准 —— 识别 → 独立求解 → 本地比对 → 批量裁决，最稳也最慢。";
+        TextView mh = tv(desc, 11, C_SUB, false);
         mh.setPadding(0, dp(8), 0, 0);
         mc.addView(mh);
         body.addView(mc);
@@ -501,9 +502,11 @@ public class MainActivity extends Activity implements Overlay.Listener {
         // 底部耗时/用量：一眼看出慢在哪一段
         long totalMs = paper.optLong("ms_total");
         if (totalMs > 0) {
+            String gm = paper.optString("grade_mode");
+            String modeLabel = "ultra".equals(gm) ? " · 极速" : "fast".equals(gm) ? " · 均衡" : " · 标准";
             String infoText = timingText(totalMs, paper.optLong("ms_recog"), paper.optLong("ms_solve"),
                     paper.optLong("ms_judge"), paper.optLong("tokens_in") + paper.optLong("tokens_out"))
-                    + ("fast".equals(paper.optString("grade_mode")) ? " · 快速" : "");
+                    + modeLabel;
             TextView info = tv(infoText, 11, Color.WHITE, false);
             info.setBackgroundColor(0xCC000000);
             info.setPadding(dp(8), dp(5), dp(8), dp(5));
@@ -553,9 +556,17 @@ public class MainActivity extends Activity implements Overlay.Listener {
 
         LinearLayout c1 = card();
         c1.addView(tv("第 " + q.optInt("no") + " 题", 12, C_SUB, true));
-        TextView stem = tv(q.optString("stem"), 16, C_TXT, false);
+        String stemText = q.optString("stem", "");
+        if (stemText.trim().isEmpty()) stemText = "正在按图读取题目…";
+        TextView stem = tv(stemText, 16, C_TXT, false);
         stem.setPadding(0, dp(8), 0, 0);
         c1.addView(stem);
+        if (q.optBoolean("verdict_fixed", false)) {
+            TextView fixed = tv("已根据重新核对的结果修正这道题的判定："
+                    + ("right".equals(q.optString("verdict")) ? "对" : "错"), 11, C_OK, true);
+            fixed.setPadding(0, dp(6), 0, 0);
+            c1.addView(fixed);
+        }
         body.addView(c1);
 
         LinearLayout c2 = card();
@@ -564,7 +575,8 @@ public class MainActivity extends Activity implements Overlay.Listener {
         JSONArray steps = q.optJSONArray("steps");
         // 渲染前按当前规则重算一遍：复算不通过（或终值不等于正确答案）的旧步骤不再「隐藏了事」，
         // 而是丢弃并重新生成，确保解析页展示的每一步都是经过复算的正确步骤。
-        reverify(steps, q.optString("ref_answer"));
+        String answer = explainAnswer(q);
+        reverify(steps, answer);
         if (hasFailedSteps(steps)) {
             try { q.remove("steps"); } catch (Exception ignored) { }
             steps = null;
@@ -581,7 +593,8 @@ public class MainActivity extends Activity implements Overlay.Listener {
                 retry.setOnClickListener(v -> { explainErr = null; render(); });
                 c2.addView(retry);
             } else {
-                c2.addView(tv("正在生成解题步骤…", 13, C_SUB, false));
+                c2.addView(tv(q.optString("stem", "").trim().isEmpty()
+                        ? "正在按图读取题目并生成解题步骤…" : "正在生成解题步骤…", 13, C_SUB, false));
                 if (!busy) generateSteps(q);
             }
             body.addView(c2);
@@ -659,6 +672,13 @@ public class MainActivity extends Activity implements Overlay.Listener {
         return false;
     }
 
+    /** 这道题当前应采用的标准答案：含□/口算以本地解出的为准，其余用记录里的标准答案。 */
+    String explainAnswer(JSONObject q) {
+        String local = Model.localAnswer(q.optString("stem", ""));
+        if (local != null && !local.isEmpty()) return local;
+        return q.optString("ref_answer", "");
+    }
+
     void generateSteps(final JSONObject q) {
         if (!db.hasApi()) {
             explainErr = "未配置模型，请到「设置」填写接口与 Key";
@@ -669,15 +689,38 @@ public class MainActivity extends Activity implements Overlay.Listener {
         new Thread(() -> {
             String err = null;
             JSONArray steps = null;
+            String newStem = null, newAnswer = null;
             try {
-                steps = Model.explain(db, q, q.optString("ref_answer"));
-                reverify(steps, q.optString("ref_answer"));
+                String stem = q.optString("stem", "");
+                if (stem.trim().isEmpty()) {
+                    // 极速模式没有存题干：按题目框从原图裁出这道题，读题 + 求解 + 步骤一次完成
+                    String imgPath = null;
+                    JSONArray imgs = paper == null ? null : paper.optJSONArray("imgs");
+                    if (imgs != null && imgs.length() > 0) imgPath = imgs.optString(0);
+                    File imgFile = imgPath == null ? null : new File(imgPath);
+                    if (imgFile == null || !imgFile.exists()) throw new Exception("原图丢失，无法读取题目");
+                    JSONObject res = Model.explainFromImage(db, imgFile, q.optJSONObject("box"));
+                    steps = res.optJSONArray("steps");
+                    newStem = res.optString("stem", "");
+                    newAnswer = res.optString("answer", "");
+                } else {
+                    JSONObject res = Model.explain(db, q, explainAnswer(q));
+                    steps = res.optJSONArray("steps");
+                    newAnswer = res.optString("answer", "");
+                }
+                String ans = (newAnswer != null && !newAnswer.isEmpty()) ? newAnswer : explainAnswer(q);
+                // 含□/口算题以本地解出的答案为准
+                String local = Model.localAnswer(newStem == null ? stem : newStem);
+                if (local != null && !local.isEmpty()) { newAnswer = local; ans = local; }
+                reverify(steps, ans);
                 if (hasFailedSteps(steps)) throw new Exception("生成的步骤仍未通过复算校验，请重试");
             } catch (Throwable e) {
                 err = msg(e);
             }
             final JSONArray st = steps;
             final String em = err;
+            final String ns = newStem;
+            final String na = newAnswer;
             runOnUiThread(() -> {
                 busy = false;
                 if (st == null || st.length() == 0) {
@@ -687,13 +730,69 @@ public class MainActivity extends Activity implements Overlay.Listener {
                 }
                 explainErr = null;
                 try {
+                    if (ns != null && !ns.isEmpty()) q.put("stem", ns);
+                    if (na != null && !na.isEmpty()) q.put("ref_answer", na);
                     q.put("steps", st);
                     q.remove("showSteps"); // 旧记录里的分步状态不再使用
+                    // 生成步骤后重新核对判定：用重新求出的正确答案比对学作答，不对就修正
+                    recheckVerdict(q, na != null && !na.isEmpty() ? na : explainAnswer(q));
                     saveCurrent();
                 } catch (Exception ignored) { }
                 render();
             });
         }).start();
+    }
+
+    /**
+     * 解析生成后复核批改结果：用重新求出的正确答案比对学作答。
+     * 只有能确定对错（精确一致 / 数值等价 / 两边都是数且不等）时才改判定，改完同步更新分数并让原图标记重绘。
+     */
+    void recheckVerdict(JSONObject q, String answer) {
+        if (q == null || answer == null || answer.trim().isEmpty()) return;
+        String sa = q.optString("student_answer", "").trim();
+        if (sa.isEmpty() || "null".equalsIgnoreCase(sa)) return;
+        boolean exact = Grade.norm(sa).equals(Grade.norm(answer));
+        boolean numEq = !exact && Model.numEqual(sa, answer);
+        Double a = Model.numValue(sa), b = Model.numValue(answer);
+        boolean numNe = !exact && !numEq && a != null && b != null;
+        if (!exact && !numEq && !numNe) return;   // 无法确定，保持原判定
+        String want = (exact || numEq) ? "right" : "wrong";
+        String old = q.optString("verdict", "");
+        if (want.equals(old)) return;
+        try {
+            q.put("verdict", want);
+            q.put("confidence", 0.95);
+            q.put("error_type", "wrong".equals(want) ? "计算失误" : "");
+            q.put("reason", "解析复核修正：正确答案 " + answer + "，学生作答 " + sa
+                    + " → " + ("right".equals(want) ? "对" : "错"));
+            q.put("basis", "解析复核修正判定");
+            q.put("verdict_fixed", true);
+            recalcCounts();
+            shownPaper = null;   // 让返回原卷时重画勾叉
+            shownBmp = null;
+            toast("已复核并修正第 " + q.optInt("no") + " 题判定");
+        } catch (Exception ignored) { }
+    }
+
+    /** 判定被修正后重算整卷 对/错/待确认 与得分。 */
+    void recalcCounts() {
+        JSONArray qs = paper == null ? null : paper.optJSONArray("questions");
+        if (qs == null) return;
+        int r = 0, w = 0, u = 0;
+        for (int i = 0; i < qs.length(); i++) {
+            JSONObject x = qs.optJSONObject(i);
+            if (x == null) continue;
+            String v = x.optString("verdict", "");
+            if ("right".equals(v)) r++;
+            else if ("wrong".equals(v)) w++;
+            else u++;
+        }
+        try {
+            paper.put("right", r);
+            paper.put("wrong", w);
+            paper.put("unsure", u);
+            paper.put("score", qs.length() == 0 ? 0 : Math.round(r * 100f / qs.length()));
+        } catch (Exception ignored) { }
     }
 
     @Override
@@ -834,9 +933,8 @@ public class MainActivity extends Activity implements Overlay.Listener {
     }
 
     /**
- * 进度轮询：每秒读一次状态文件。
- * 批改跑在前台服务里，Activity 只是个观察者——这样 Activity 被销毁也不影响批改，
- * 用户回到 App 时读到的就是最新的阶段。
+ * 进度轮询：批改跑在前台服务里，Activity 只是个观察者——这样 Activity 被销毁也不影响批改，
+ * 用户回到 App 时读到的就是最新的阶段。300ms 一轮，批完能尽快切到结果页。
  */
     void startTicker() {
         stopTicker();
@@ -844,10 +942,10 @@ public class MainActivity extends Activity implements Overlay.Listener {
             public void run() {
                 if (!grading) return;
                 pollJob();
-                ticker.postDelayed(this, 1000);
+                ticker.postDelayed(this, 300);
             }
         };
-        ticker.postDelayed(tickRun, 1000);
+        ticker.postDelayed(tickRun, 300);
     }
 
     /** 读状态文件刷新阶段文案；发现批完或失败就切到结果页/失败页。 */
@@ -1064,8 +1162,11 @@ public class MainActivity extends Activity implements Overlay.Listener {
         if (o.outWidth <= 0 || o.outHeight <= 0)
             throw new Exception("图片读取失败：无法解码（格式不支持或文件为空）");
 
+        int maxSide = db.ultraMode() ? 1152 : 1288;
         int sample = 1;
-        while (o.outWidth / (sample * 2) > 1288 || o.outHeight / (sample * 2) > 1288) sample *= 2;
+        int longSide = Math.max(o.outWidth, o.outHeight);
+        // 先按 2 的幂采样解到不小于 maxSide，再精确缩到 maxSide，保证上传图片尺寸稳定
+        while (longSide / (sample * 2) >= maxSide) sample *= 2;
 
         BitmapFactory.Options o2 = new BitmapFactory.Options();
         o2.inSampleSize = sample;
@@ -1084,10 +1185,21 @@ public class MainActivity extends Activity implements Overlay.Listener {
             bm = rotated;
         }
 
+        // 长边超过上限就等比缩小，避免大图原样上传拖慢速度、浪费 token
+        int bw = bm.getWidth(), bh = bm.getHeight();
+        if (Math.max(bw, bh) > maxSide) {
+            float scale = maxSide / (float) Math.max(bw, bh);
+            int nw = Math.max(1, Math.round(bw * scale));
+            int nh = Math.max(1, Math.round(bh * scale));
+            Bitmap scaled = Bitmap.createScaledBitmap(bm, nw, nh, true);
+            if (scaled != bm) bm.recycle();
+            bm = scaled;
+        }
+
         File f = new File(db.pagesDir, "p_" + System.currentTimeMillis() + ".jpg");
         FileOutputStream fos = new FileOutputStream(f);
         try {
-            if (!bm.compress(Bitmap.CompressFormat.JPEG, 75, fos))
+            if (!bm.compress(Bitmap.CompressFormat.JPEG, db.ultraMode() ? 72 : 75, fos))
                 throw new Exception("图片保存失败：JPEG 压缩返回失败");
         } finally {
             try { fos.close(); } catch (Exception ignored) { }
@@ -1452,7 +1564,7 @@ public class MainActivity extends Activity implements Overlay.Listener {
                 "对错画在原照片上：对的绿勾、错的红圈，错题旁有「解析」。",
                 "解析页是纯文字：上面题干，下面一步步行解题。",
                 "每份卷子自动留一条记录，原图和结果都在本机。",
-                "批改耗时和 token 用量写在结果页底部；快速/标准模式在批改页切换。",
+                "批改耗时和 token 用量写在结果页底部；极速/均衡/标准模式在批改页切换。",
                 "Key 只存在这台手机上。"
         };
         for (String n : notes) {

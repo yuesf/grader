@@ -319,6 +319,56 @@ public class CoreTest {
         }
 
         System.out.println();
+        System.out.println("=== 本地求正确答案：含□等式解□ + 修正本地验算的 ref ===");
+        {
+            eq("解□：(420-168)÷□÷2=3", Model.localAnswer("(420-168)÷□÷2=3"), "42");
+            eq("解□：52×□-720÷48=921", Model.localAnswer("52×□-720÷48=921"), "18");
+            eq("解□：□×[165-(65+43)]=741", Model.localAnswer("□×[165-(65+43)]=741"), "13");
+            eq("解□：链式等式 □×8=32+79=111", Model.localAnswer("□×8=32+79=111"), "13.875");
+            eq("解□：□÷2+3=5", Model.localAnswer("□÷2+3=5"), "4");
+            eq("解□：3×(□+1)=12", Model.localAnswer("3×(□+1)=12"), "3");
+            check("□8 这类数位填空不硬解", Model.localAnswer("□8÷32+79=111") == null);
+            check("多个□不硬解", Model.localAnswer("□+□=10") == null);
+            eq("口算直接算结果", Model.localAnswer("8-0.7="), "7.3");
+            check("应用题不求答案", Model.localAnswer("小明有12个苹果，分给3人，每人几个？") == null);
+
+            // 含□答错时，ref 必须是正确的□值，而不是把学生错误答案代进去算出来的等式值
+            Model.LocalResult w1 = Model.localVerify("(420-168)÷□÷2=3", "68");
+            check("含□答错 → 判错", w1 != null && "wrong".equals(w1.verdict));
+            eq("含□答错的 ref 是正确答案 42（不是 1.852941）", w1 == null ? null : w1.ref, "42");
+            Model.LocalResult w2 = Model.localVerify("52×□-720÷48=921", "78");
+            eq("含□答错的 ref 是 18（不是 4041）", w2 == null ? null : w2.ref, "18");
+            Model.LocalResult r1 = Model.localVerify("□×[165-(65+43)]=741", "13");
+            eq("含□答对的 ref 是 13（不是 741）", r1 == null ? null : r1.ref, "13");
+            check("含□答对 → right", r1 != null && "right".equals(r1.verdict));
+
+            // 极速模式条目解析：坐标 0~1000 换算成 0~1
+            JSONArray it = new JSONArray("[7,\"5.1\",\"right\",\"5.1\",80,120,600,250]");
+            JSONObject fq = Model.fastItem(it, 0, 0, 1, 1);
+            check("极速条目解析成功", fq != null && "right".equals(fq.optString("verdict")));
+            JSONObject fb = fq == null ? null : fq.optJSONObject("box");
+            check("极速坐标换算正确", fb != null && Math.abs(fb.optDouble("x") - 0.08) < 1e-9
+                    && Math.abs(fb.optDouble("y") - 0.12) < 1e-9
+                    && Math.abs(fb.optDouble("w") - 0.6) < 1e-9
+                    && Math.abs(fb.optDouble("h") - 0.25) < 1e-9);
+            check("非数组条目直接丢弃", Model.fastItem(null, 0, 0, 1, 1) == null);
+
+            // 合并分条结果：按阅读顺序重排并重新编号
+            java.util.List<JSONObject> merged = new java.util.ArrayList<>();
+            JSONObject m1 = Model.fastItem(new JSONArray("[1,\"1\",\"right\",\"1\",500,800,100,100]"), 0, 0, 1, 1);
+            JSONObject m2 = Model.fastItem(new JSONArray("[1,\"2\",\"wrong\",\"3\",100,100,100,100]"), 0, 0, 1, 1);
+            JSONObject m3 = Model.fastItem(new JSONArray("[2,\"4\",\"right\",\"4\",600,110,100,100]"), 0, 0, 1, 1);
+            merged.add(m1); merged.add(m2); merged.add(m3);
+            JSONArray sorted = Model.mergeFastQuestions(merged);
+            check("合并后按从上到下排序并重编号",
+                    sorted.length() == 3
+                            && "2".equals(sorted.optJSONObject(0).optString("student_answer"))
+                            && "4".equals(sorted.optJSONObject(1).optString("student_answer"))
+                            && "1".equals(sorted.optJSONObject(2).optString("student_answer"))
+                            && sorted.optJSONObject(2).optInt("no") == 3);
+        }
+
+        System.out.println();
         System.out.println("通过 " + pass + " 项，失败 " + fail + " 项");
         if (fail > 0) System.exit(1);
     }

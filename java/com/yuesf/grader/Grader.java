@@ -139,6 +139,31 @@ public class Grader {
             if (img == null || !img.exists()) {
                 throw new Exception("原图丢失（应用私有目录里的图片不见了），请重新拍一张");
             }
+            JSONArray qs = new JSONArray();
+            int right = 0, wrong = 0, unsure = 0;
+            String chkSummary = "";
+            int chkFailed = 0;
+            if (db.ultraMode()) {
+                // ===== 极速模式：读图 + 求解 + 判分一次视觉调用完成，目标 3~5 秒 =====
+                stage = "极速批改";
+                stage("极速批改：读图、求解、判分一次完成…");
+                long g0 = System.currentTimeMillis();
+                JSONArray fastQs = Model.gradeFast(db, img, Model.ULTRA_BANDS);
+                tRecog = System.currentTimeMillis() - g0;
+                kRecog = Model.usageIn() + Model.usageOut();
+                if (fastQs.length() == 0)
+                    throw new Exception("模型没有识别出任何题目（可能没拍清或返回被截断）");
+                for (int i = 0; i < fastQs.length(); i++) {
+                    JSONObject s = fastQs.optJSONObject(i);
+                    if (s == null) continue;
+                    JSONObject q = buildFastQuestion(s);
+                    String v = q.optString("verdict");
+                    if ("right".equals(v)) right++;
+                    else if ("wrong".equals(v)) wrong++;
+                    else unsure++;
+                    qs.put(q);
+                }
+            } else {
             stage("照片已读取，正在上传识别题目…");
 
             stage = "识别题目";
@@ -167,6 +192,8 @@ public class Grader {
             if (chk.hasIssue()) {
                 Model.log("识别校验：" + chk.summary());
             }
+            chkSummary = chk.summary();
+            chkFailed = chk.failedNos.size();
 
             stage("已识别 " + recog.length() + " 道题" + (reused ? "（复用上次识别）" : "")
                     + "，正在独立求解标准答案…");
@@ -217,9 +244,6 @@ public class Grader {
                     if (a != null) refs.put(a.optInt("no"), a.optString("answer"));
                 }
             }
-
-            JSONArray qs = new JSONArray();
-            int right = 0, wrong = 0, unsure = 0;
 
             // 第一步：本地比对，能不用模型的就不用
             java.util.List<JSONObject> pending = new java.util.ArrayList<>();
@@ -274,7 +298,7 @@ public class Grader {
                     q.put("error_type", "right".equals(lv) ? "" : "计算失误");
                     q.put("reason", lr.reason);
                     q.put("basis", lr.reason);
-                    q.put("ref_answer", lr.ref.isEmpty() ? sa : lr.ref);
+                    q.put("ref_answer", lr.ref);
                     q.put("ref_source", "本地验算");
                     q.put("local_verify", true);
                     if ("right".equals(lv)) right++; else wrong++;
@@ -445,6 +469,7 @@ public class Grader {
                 tJudge += System.currentTimeMillis() - j0;
                 kJudge += (Model.usageIn() - in0) + (Model.usageOut() - out0);
             }
+            } // end 非极速模式
 
             stage = "组装记录";
             long total = System.currentTimeMillis() - tStart;
@@ -500,8 +525,8 @@ public class Grader {
             rec.put("prompt_version", Model.PROMPT_VERSION);
             rec.put("incomplete", incomplete);
             rec.put("self_check", selfCheck);
-            rec.put("recognize_check", chk.summary());
-            rec.put("locate_failed", chk.failedNos.size());
+            rec.put("recognize_check", chkSummary);
+            rec.put("locate_failed", chkFailed);
         } catch (Throwable e) {
             err = stage + "失败：" + msg(e);
             Model.log("grade 失败 @" + stage + "：" + msg(e));
@@ -549,6 +574,54 @@ public class Grader {
 
     static String norm(String s) {
         return Grade.norm(s);
+    }
+
+    /** 极速模式单题：模型同图返回的作答/正确答案/判定 + 本地数值复核。 */
+    JSONObject buildFastQuestion(JSONObject s) throws Exception {
+        String sa = s.optString("student_answer", "");
+        String ref = s.optString("ref_answer", "");
+        String verdict = s.optString("verdict", "unsure");
+        JSONObject q = new JSONObject();
+        q.put("no", s.optInt("no"));
+        q.put("stem", "");              // 极速模式不输出题干，点「解析」时再按题目框读图
+        q.put("group", "");
+        q.put("student_answer", sa);
+        q.put("ref_answer", ref);
+        q.put("box", s.optJSONObject("box"));
+        q.put("answer_box", JSONObject.NULL);
+        q.put("type", "计算");
+        q.put("type_code", Grade.T_CALC);
+        q.put("showSteps", 0);
+
+        String saTrim = sa.trim();
+        if (saTrim.isEmpty() || "null".equalsIgnoreCase(saTrim)) {
+            q.put("verdict", "unsure");
+            q.put("confidence", 0.3);
+            q.put("unanswered", true);
+            q.put("error_type", "");
+            q.put("reason", "未作答（图中未见学生写的答案）");
+            q.put("basis", "未作答");
+            q.put("ref_source", ref.isEmpty() ? "未判定" : "模型同图求解");
+            return q;
+        }
+        // 本地数值复核：与正确答案数值等价直接判对；两边都是数且不等直接判错
+        if (!ref.trim().isEmpty()) {
+            if (Grade.norm(sa).equals(Grade.norm(ref)) || Model.numEqual(sa, ref)) {
+                verdict = "right";
+            } else {
+                Double a = Model.numValue(sa), b = Model.numValue(ref);
+                if (a != null && b != null) verdict = "wrong";
+            }
+        }
+        if (!"right".equals(verdict) && !"wrong".equals(verdict)) verdict = "unsure";
+        double conf = ("right".equals(verdict) || "wrong".equals(verdict)) ? 0.95 : 0.5;
+        q.put("verdict", verdict);
+        q.put("confidence", conf);
+        q.put("error_type", "wrong".equals(verdict) ? "计算失误" : "");
+        q.put("reason", "极速模式：同图求解并判分" + (ref.isEmpty() ? "" : "，正确答案 " + ref));
+        q.put("basis", "极速模式同图判定");
+        q.put("ref_source", "极速模式");
+        return q;
     }
 
     static String msg(Throwable e) {

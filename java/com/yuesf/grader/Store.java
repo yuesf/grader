@@ -22,7 +22,7 @@ import java.util.List;
  */
 public class Store {
 
-    static final String[] CFG_KEYS = {"apiBase", "apiKey", "modelVision", "modelText", "gradeMode"};
+    static final String[] CFG_KEYS = {"apiBase", "apiKey", "modelVision", "modelText", "gradeMode", "gradeModeV2"};
 
     private final SharedPreferences sp;
     private final File recordsDir;
@@ -142,13 +142,16 @@ public class Store {
      * standard 标准：识别 → 独立求解 → 本地比对 → 批量裁决，最稳也最慢。
      */
     public String gradeMode() {
-        String m = get("gradeMode", "");
+        String m = get("gradeModeV2", "");
         if ("ultra".equals(m) || "fast".equals(m) || "standard".equals(m)) return m;
-        return "ultra";
+        // 旧配置只有 fast/standard：原来选「快速」的用户直接升到「极速」，选「标准」的保持标准
+        return "standard".equals(get("gradeMode", "")) ? "standard" : "ultra";
     }
 
     public void setGradeMode(String m) {
-        put("gradeMode", "ultra".equals(m) ? "ultra" : "fast".equals(m) ? "fast" : "standard");
+        String v = "ultra".equals(m) ? "ultra" : "fast".equals(m) ? "fast" : "standard";
+        put("gradeMode", v);
+        put("gradeModeV2", v);
     }
 
     public boolean ultraMode() { return "ultra".equals(gradeMode()); }
@@ -325,7 +328,8 @@ public class Store {
                 FileOutputStream fos = new FileOutputStream(f);
                 fos.write(one.toString().getBytes("utf-8"));
                 fos.flush();
-                fos.getFD().sync();
+                // 题目级记录是一题一文件的辅助存档，不再逐个 fsync（几十题会拖慢批改收尾）；
+                // 卷级记录仍保留 fsync，保证主数据一定落盘。
                 fos.close();
                 n++;
             } catch (Exception ignored) {

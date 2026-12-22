@@ -1,5 +1,7 @@
 package com.yuesf.grader;
 
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.util.Base64;
 
 import org.json.JSONArray;
@@ -15,6 +17,14 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /** 全部模型调用：识别、独立求解、判分、解析生成、步骤复算。 */
 public class Model {
@@ -22,19 +32,27 @@ public class Model {
     /** 提示词版本：随提示词改动递增，写进记录用于将来的评测追溯。 */
     public static final String PROMPT_VERSION = "2026.12.21-v2-小题级";
 
-    /** 一次批改（或一次解析）累计的 token 用量，用于给用户看真实消耗。 */
+    /** 极速模式把整页横向切成几条并行请求；条数越多单条越快，但请求数也越多。 */
+    public static final int ULTRA_BANDS = 3;
+
+    /** 一次批改（或一次解析）累计的 token 用量，用于给用户看真实消耗。极速模式多条并行会并发累加。 */
     static long tokIn = 0, tokOut = 0;
+
+    static synchronized void addUsage(long in, long out) {
+        tokIn += in;
+        tokOut += out;
+    }
 
     /* ---------------- 分环节超时（毫秒） ---------------- */
 
-    /** 识图：整页图片上传 + 多模态推理，给足 90 秒。 */
-    static final int TIMEOUT_RECOGNIZE = 90_000;
-    /** 判分：纯文本推理，30 秒。 */
-    static final int TIMEOUT_JUDGE = 30_000;
+    /** 识图：整页图片上传 + 多模态推理，大图 low effort 实测 78 秒，给足 120 秒。 */
+    static final int TIMEOUT_RECOGNIZE = 120_000;
+    /** 判分：M4 推理模型深度思考慢，一次求解判分可能要 60+ 秒，给足 120 秒。 */
+    static final int TIMEOUT_JUDGE = 120_000;
     /** 解析：还原解题过程，步骤多，给 90 秒。 */
     static final int TIMEOUT_EXPLAIN = 90_000;
-    /** 求解：纯文本推理，30 秒。 */
-    static final int TIMEOUT_SOLVE = 30_000;
+    /** 求解：M4 推理慢，同判分给足 120 秒。 */
+    static final int TIMEOUT_SOLVE = 120_000;
     /** 拉模型列表：短请求。 */
     static final int TIMEOUT_MODELS = 30_000;
     /** 建连超时：网络不通时别干等。 */
@@ -119,15 +137,38 @@ public class Model {
             + "规则：等价形式（0.5 与 1/2、带不带单位）判 right；形式不同但数学上等价判 right；"
             + "无法确定必须是 unsure，禁止硬判。每一题都要返回一条，no 必须与输入一致。";
 
-    static final String EXPLAIN = "你是讲解器。给你一道数学题、正确答案。请还原它的解题过程。"
-            + "只输出 JSON：{\"steps\":[{\"desc\":\"这一步做什么\",\"expr\":\"这一步的算式\",\"result\":\"这一步得出的结果\"}]}"
+    /** 极速模式：读图 + 求解 + 判分一次视觉调用完成；紧凑数组输出，省时间也省 token。 */
+    static final String FAST_GRADE = "你是数学阅卷机。读图完成三件事：找出每一道小题、算出正确答案、判断学生作答对错。"
+            + "只输出一个 JSON 对象，不要解释、不要代码块。"
+            + "输出格式：{\"q\":[[题号,学生作答原文,right|wrong|unsure,正确答案,x,y,w,h],...]}"
+            + "说明：①题号从 1 开始按阅读顺序连续编号；②x,y,w,h 是该小题（含作答）的归一化坐标，取 0~1000 的整数；"
+            + "③学生没写答案时第 2 项填空字符串；④看不清或拿不准的题不要输出。"
+            + "判分规则：先独立算出正确答案再比对，不要被学生答案带偏；等价形式（0.5 与 1/2、带不带单位）判 right；"
+            + "学生作答与正确答案数学上不一致判 wrong；确实无法判断才写 unsure。";
+
+    static final String EXPLAIN = "你是讲解器。给你一道数学题和之前的参考答案。"
+            + "请先独立重新求解，核对参考答案是否正确，再给出解题过程。"
+            + "只输出 JSON：{\"answer\":\"你核对后的正确答案\",\"steps\":[{\"desc\":\"这一步做什么\",\"expr\":\"这一步的算式\",\"result\":\"这一步得出的结果\"}]}"
             + "要求："
             + "1) 每一步都要有 expr 算式；每一步 expr 只能写一个算式，禁止用分号、逗号把多个算式拼在同一格；"
-            + "2) 顺着推到给定的正确答案，最后一步的结果必须等于正确答案；"
+            + "2) 顺着推到 answer，最后一步的结果必须等于 answer；"
             + "3) 系统会逐行复算每一步 expr 的等式，必须真的算得对，不能凑数；"
             + "4) 需要验算时只把求出的值代回原式算一遍、确认等式成立即可，"
             + "禁止写「≠」「!=」「约等于」「反例」或任何否定式结论，禁止自己引入题外数字；"
             + "5) 不要跳步，不要只给结论；步骤 3~7 步。";
+
+    /** 极速模式没有存题干：解析时按题目框裁图，读题 + 求解 + 给步骤一次完成。 */
+    static final String EXPLAIN_IMAGE = "你是数学讲解器。图片是试卷上的一道题（可能带一点相邻题或边距）。"
+            + "请读出这道题的题干，算出正确答案，并给出解题步骤。"
+            + "只输出 JSON：{\"stem\":\"题干原文\",\"answer\":\"正确答案\","
+            + "\"steps\":[{\"desc\":\"这一步做什么\",\"expr\":\"这一步的算式\",\"result\":\"这一步得出的结果\"}]}"
+            + "要求："
+            + "1) stem 只写这一道题的题干，不要带题号和旁边其他题；"
+            + "2) answer 必须是可直接比对的最终结果；"
+            + "3) 每一步都要有 expr 算式；每一步 expr 只能写一个算式，必须真的算得对；"
+            + "4) 最后一步的结果必须等于 answer；"
+            + "5) 严禁写「≠」「!=」「约等于」「反例」或任何否定式结论；"
+            + "6) 不要跳步，不要只给结论；步骤 3~7 步。";
 
     /* ---------------- 对外方法 ---------------- */
 
@@ -148,8 +189,10 @@ public class Model {
         im.put("image_url", u);
         content.put(im);
 
-        // 小题级识别：一页口算可能几十道，输出 token 必须放大，否则 JSON 被截断
-        JSONObject j = chatJson(db, db.modelVision(), RECOGNIZE, content, null, 20000, "medium", TIMEOUT_RECOGNIZE);
+        // 小题级识别：一页口算可能几十道，输出 token 必须放大，否则 JSON 被截断。
+        // effort 用 low：识图只是提取题目文字与坐标，不需要深度推理；medium 会让 M3.1-Flash
+        // 对大图思考 90+ 秒而超时（真机实测，极速模式用 low 则 30~78 秒稳定返回）。
+        JSONObject j = chatJson(db, db.modelVision(), RECOGNIZE, content, null, 20000, "low", TIMEOUT_RECOGNIZE);
         JSONArray arr = j.optJSONArray("questions");
         return arr == null ? new JSONArray() : arr;
     }
@@ -226,15 +269,267 @@ public class Model {
         return map;
     }
 
+    /* ---------------- 极速模式：一次视觉调用完成识别 + 求解 + 判分 ---------------- */
+
     /**
-     * 生成解题步骤：每一步都本地复算，算错就把具体问题和那一步一起退回给模型改，
-     * 最多 3 轮。改到全部通过才返回；仍然复算不一致就明确报错（交给 UI 提示重试），
-     * 不再靠「隐藏错误步骤」糊弄过去。
+     * 极速批改：返回按阅读顺序编号的题目数组，每题含
+     * no / student_answer / verdict / ref_answer / box（归一化坐标）。
+     * bands > 1 时把整页按横向切成若干条，带重叠并行请求再合并去重，
+     * 单条输出 token 变少，墙钟时间大幅缩短。
      */
-    public static JSONArray explain(Store db, JSONObject q, String answer) throws Exception {
-        String baseUser = "题目：" + q.optString("stem") + "\n正确答案：" + answer
-                + "\n请还原解题过程。";
+    public static JSONArray gradeFast(Store db, File img, int bands) throws Exception {
+        if (bands < 1) bands = 1;
+        List<JSONObject> all = new ArrayList<>();
+        if (bands == 1) {
+            byte[] raw = readAll(img);
+            JSONArray arr = fastItems(db, raw, null);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject q = fastItem(arr.optJSONArray(i), 0, 0, 1, 1);
+                if (q != null) all.add(q);
+            }
+        } else {
+            Bitmap bm = BitmapFactory.decodeFile(img.getAbsolutePath());
+            if (bm == null) throw new Exception("图片解码失败");
+            final int W = bm.getWidth(), H = bm.getHeight();
+            if (W <= 0 || H <= 0) throw new Exception("图片尺寸异常");
+            if (H < bands * 160) bands = Math.max(1, H / 160);   // 图太矮就不硬切
+            final int overlap = (int) (H * 0.05);
+            ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, bands));
+            List<Future<List<JSONObject>>> futs = new ArrayList<>();
+            for (int bi = 0; bi < bands; bi++) {
+                final int top = Math.max(0, bi * H / bands - overlap);
+                final int bottom = Math.min(H, (bi + 1) * H / bands + overlap);
+                final int coreLo = bi * H / bands;
+                final int coreHi = (bi + 1) * H / bands;
+                final int idx = bi, total = bands;
+                final Bitmap strip = Bitmap.createBitmap(bm, 0, top, W, bottom - top);
+                futs.add(pool.submit(new Callable<List<JSONObject>>() {
+                    public List<JSONObject> call() throws Exception {
+                        byte[] raw = jpeg(strip, 72);
+                        String extra = "这张图是整页试卷的第 " + (idx + 1) + "/" + total + " 条（从上到下），"
+                                + "只输出落在这一条里的题。";
+                        JSONArray arr = fastItems(db, raw, extra);
+                        List<JSONObject> out = new ArrayList<>();
+                        double oy = (double) top / H, sy = (double) (bottom - top) / H;
+                        for (int k = 0; k < arr.length(); k++) {
+                            JSONObject q = fastItem(arr.optJSONArray(k), 0, oy, 1, sy);
+                            if (q == null) continue;
+                            JSONObject box = q.optJSONObject("box");
+                            double cy = (box.optDouble("y", 0) + box.optDouble("h", 0) / 2) * H;
+                            // 只保留中心落在本条核心区的题，避免相邻条重复
+                            if (cy >= coreLo && (cy < coreHi || idx == total - 1)) out.add(q);
+                        }
+                        return out;
+                    }
+                }));
+            }
+            Exception firstErr = null;
+            for (Future<List<JSONObject>> f : futs) {
+                try {
+                    all.addAll(f.get());
+                } catch (Exception e) {
+                    Throwable c = e.getCause() == null ? e : e.getCause();
+                    if (firstErr == null) firstErr = c instanceof Exception ? (Exception) c : new Exception(c.toString());
+                    log("极速分条失败：" + (c.getMessage() == null ? c.toString() : c.getMessage()));
+                }
+            }
+            pool.shutdown();
+            if (all.isEmpty() && firstErr != null) throw firstErr;
+        }
+
+        return mergeFastQuestions(all);
+    }
+
+    /** 极速模式合并：按阅读顺序（y 量化成行、同行从左到右）排序并重新编号 1..N。 */
+    static JSONArray mergeFastQuestions(List<JSONObject> all) {
+        Collections.sort(all, new Comparator<JSONObject>() {
+            public int compare(JSONObject a, JSONObject b) {
+                JSONObject ba = a.optJSONObject("box"), bb = b.optJSONObject("box");
+                double ya = ba == null ? 0 : ba.optDouble("y", 0) + ba.optDouble("h", 0) / 2;
+                double yb = bb == null ? 0 : bb.optDouble("y", 0) + bb.optDouble("h", 0) / 2;
+                long ra = Math.round(ya / 0.025), rb = Math.round(yb / 0.025);
+                if (ra != rb) return Long.compare(ra, rb);
+                double xa = ba == null ? 0 : ba.optDouble("x", 0);
+                double xb = bb == null ? 0 : bb.optDouble("x", 0);
+                return Double.compare(xa, xb);
+            }
+        });
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < all.size(); i++) {
+            JSONObject q = all.get(i);
+            try { q.put("no", i + 1); } catch (Exception ignored) { }
+            out.put(q);
+        }
+        return out;
+    }
+
+    /** 极速模式单次调用：把 JPEG 字节连同提示词发给识图模型，返回原始条目数组。 */
+    static JSONArray fastItems(Store db, byte[] raw, String extra) throws Exception {
+        JSONArray content = new JSONArray();
+        JSONObject t = new JSONObject();
+        t.put("type", "text");
+        t.put("text", "读这张试卷图片，逐题给出学生作答、对错、正确答案和位置。"
+                + (extra == null ? "" : extra));
+        content.put(t);
+        JSONObject im = new JSONObject();
+        im.put("type", "image_url");
+        JSONObject u = new JSONObject();
+        u.put("detail", "high");
+        u.put("url", "data:image/jpeg;base64," + Base64.encodeToString(raw, Base64.NO_WRAP));
+        im.put("image_url", u);
+        content.put(im);
+        // 一条分带可能含多道题，紧凑数组输出也要 8000+ token；6000 会让 M3.1-Flash 思考后被截断
+        JSONObject j = chatJson(db, db.modelVision(), FAST_GRADE, content, null, 12000, "low", TIMEOUT_RECOGNIZE);
+        JSONArray arr = j.optJSONArray("q");
+        if (arr == null) arr = j.optJSONArray("results");
+        if (arr == null) arr = j.optJSONArray("questions");
+        return arr == null ? new JSONArray() : arr;
+    }
+
+    /** 把一条 [题号, 作答, 判定, 答案, x, y, w, h] 转成记录用 JSON；坐标从 0~1000 换算到整页 0~1。 */
+    static JSONObject fastItem(JSONArray it, double ox, double oy, double sx, double sy) {
+        if (it == null || it.length() < 4) return null;
+        try {
+            JSONObject q = new JSONObject();
+            q.put("student_answer", it.isNull(1) ? "" : it.optString(1, ""));
+            String v = it.optString(2, "").trim().toLowerCase();
+            if (v.startsWith("r") || "对".equals(v) || "正确".equals(v)) v = "right";
+            else if (v.startsWith("w") || "错".equals(v) || "错误".equals(v)) v = "wrong";
+            else v = "unsure";
+            q.put("verdict", v);
+            q.put("ref_answer", it.isNull(3) ? "" : it.optString(3, ""));
+            double x = it.optDouble(4, 0), y = it.optDouble(5, 0), w = it.optDouble(6, 0), h = it.optDouble(7, 0);
+            JSONObject box = new JSONObject();
+            box.put("x", clamp01(ox + x / 1000.0 * sx));
+            box.put("y", clamp01(oy + y / 1000.0 * sy));
+            box.put("w", clamp01(w / 1000.0 * sx));
+            box.put("h", clamp01(h / 1000.0 * sy));
+            q.put("box", box);
+            return q;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static double clamp01(double v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+
+    static byte[] jpeg(Bitmap bm, int quality) {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        bm.compress(Bitmap.CompressFormat.JPEG, quality, bos);
+        return bos.toByteArray();
+    }
+
+    /* ---------------- 按图解析（极速模式没有存题干时用） ---------------- */
+
+    /**
+     * 按题目框裁图，调用识图模型读出题干/正确答案并生成步骤；
+     * 和文本解析一样逐行复算，算错就把问题退回让模型改，最多 3 轮。
+     * 返回 JSON：{stem, answer, steps}。
+     */
+    public static JSONObject explainFromImage(Store db, File img, JSONObject box) throws Exception {
+        byte[] raw = cropJpeg(img, box, 0.25);
+        String baseUser = "请读图回答，只输出 JSON。";
         String user = baseUser;
+        String lastIssues = "", lastStem = "", lastAnswer = "";
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            JSONArray content = new JSONArray();
+            JSONObject t = new JSONObject();
+            t.put("type", "text");
+            t.put("text", user);
+            content.put(t);
+            JSONObject im = new JSONObject();
+            im.put("type", "image_url");
+            JSONObject u = new JSONObject();
+            u.put("detail", "high");
+            u.put("url", "data:image/jpeg;base64," + Base64.encodeToString(raw, Base64.NO_WRAP));
+            im.put("image_url", u);
+            content.put(im);
+            String sys = attempt == 1 ? EXPLAIN_IMAGE
+                    : (EXPLAIN_IMAGE + "\n这是第 " + attempt + " 次生成：上一版有复算不一致的步骤，"
+                    + "这次必须逐条改正，只输出 JSON。");
+            JSONObject j = chatJson(db, db.modelVision(), sys, content, null, 8000, "low", TIMEOUT_EXPLAIN);
+            JSONArray steps = j.optJSONArray("steps");
+            if (steps == null) steps = new JSONArray();
+            String answer = j.optString("answer", "");
+            String stem = j.optString("stem", "");
+            // 含□ / 口算题以本地解出的答案为准
+            String local = localAnswer(stem);
+            if (local != null && !local.isEmpty()) answer = local;
+            lastStem = stem;
+            lastAnswer = answer;
+            String issues = stepsIssue(steps, answer);
+            if (issues.isEmpty()) {
+                try { j.put("answer", answer); } catch (Exception ignored) { }
+                return j;
+            }
+            lastIssues = issues;
+            log("按图解析复算未过（第 " + attempt + " 次）：" + issues);
+            user = baseUser + "\n正确答案是「" + answer + "」。上一版步骤有下面的问题，请逐条修正后重新输出完整 JSON：\n"
+                    + issues;
+        }
+        // 兜底：本地按题干 + 正确答案构造一条成立的步骤
+        JSONArray fb = fallbackSteps(lastStem, lastAnswer);
+        if (fb != null && fb.length() > 0 && stepsIssue(fb, lastAnswer).isEmpty()) {
+            JSONObject out = new JSONObject();
+            try {
+                out.put("stem", lastStem);
+                out.put("answer", lastAnswer);
+                out.put("steps", fb);
+            } catch (Exception ignored) { }
+            return out;
+        }
+        throw new Exception("步骤复算仍不一致：" + cut(lastIssues, 160));
+    }
+
+    /** 按归一化框从原图裁出题目区域（带 padRatio 边距）并压成 JPEG 字节。 */
+    static byte[] cropJpeg(File img, JSONObject box, double padRatio) throws Exception {
+        Bitmap bm = BitmapFactory.decodeFile(img.getAbsolutePath());
+        if (bm == null) throw new Exception("图片解码失败");
+        int W = bm.getWidth(), H = bm.getHeight();
+        int x = 0, y = 0, w = W, h = H;
+        if (box != null) {
+            double bx = box.optDouble("x", 0), by = box.optDouble("y", 0);
+            double bw = box.optDouble("w", 0), bh = box.optDouble("h", 0);
+            if (bw > 0 && bh > 0) {
+                int px = (int) (bx * W), py = (int) (by * H);
+                int pw = (int) (bw * W), ph = (int) (bh * H);
+                int padX = (int) (pw * padRatio) + 16, padY = (int) (ph * padRatio) + 16;
+                int x1 = Math.max(0, px - padX), y1 = Math.max(0, py - padY);
+                int x2 = Math.min(W, px + pw + padX), y2 = Math.min(H, py + ph + padY);
+                if (x2 > x1 && y2 > y1) {
+                    x = x1; y = y1; w = x2 - x1; h = y2 - y1;
+                }
+            }
+        }
+        Bitmap crop = (x == 0 && y == 0 && w == W && h == H) ? bm : Bitmap.createBitmap(bm, x, y, w, h);
+        // 单道口算题裁出来可能只有几十像素，太小视觉模型看不清；等比放大到长边至少 480px 再送
+        int cw = crop.getWidth(), ch = crop.getHeight();
+        int ls = Math.max(cw, ch);
+        if (ls > 0 && ls < 480) {
+            float k = 480f / ls;
+            Bitmap up = Bitmap.createScaledBitmap(crop, Math.max(1, Math.round(cw * k)),
+                    Math.max(1, Math.round(ch * k)), true);
+            if (up != crop) crop = up;
+        }
+        return jpeg(crop, 80);
+    }
+
+    /**
+     * 生成解题步骤并重新核对正确答案：
+     *  - 先让模型独立重新求解，返回它核对后的 answer；
+     *  - 含□/口算题以本地解出的答案为准；
+     *  - 每一步都本地复算，算错就把具体问题退回给模型改，最多 3 轮；
+     *  - 3 轮仍不对时用本地兜底构造正确步骤，再不行明确报错。
+     * 返回 JSON：{answer, steps}。
+     */
+    public static JSONObject explain(Store db, JSONObject q, String answer) throws Exception {
+        String local = localAnswer(q.optString("stem"));
+        if (local != null && !local.isEmpty()) answer = local;
+        String given = answer == null ? "" : answer;
+        String baseUser = "题目：" + q.optString("stem") + "\n之前的参考答案：" + given
+                + "\n请独立重新求解核对，并还原解题过程。";
+        String user = baseUser;
+        String finalAns = given;
         String lastIssues = "";
         for (int attempt = 1; attempt <= 3; attempt++) {
             String sys = attempt == 1 ? EXPLAIN
@@ -243,19 +538,32 @@ public class Model {
             JSONObject j = chatJson(db, db.modelText(), sys, null, user, 8000, "low", TIMEOUT_EXPLAIN);
             JSONArray steps = j.optJSONArray("steps");
             if (steps == null) steps = new JSONArray();
-            String issues = stepsIssue(steps, answer);
-            if (issues.isEmpty()) return steps;
+            String modelAns = j.optString("answer", "");
+            // 本地能解的以本地为准；否则采用模型重新核对后的答案，最后退回原参考答案
+            if (local != null && !local.isEmpty()) finalAns = local;
+            else if (!modelAns.trim().isEmpty()) finalAns = modelAns.trim();
+            else finalAns = given;
+            String issues = stepsIssue(steps, finalAns);
+            if (issues.isEmpty()) {
+                try { j.put("answer", finalAns); } catch (Exception ignored) { }
+                return j;
+            }
             lastIssues = issues;
             log("解析步骤复算未过（第 " + attempt + " 次）：" + issues);
-            user = baseUser + "\n\n上一版生成的步骤有下面的问题，请逐条修正后重新输出完整的 3~7 步（只输出 JSON）：\n"
+            user = "题目：" + q.optString("stem") + "\n核对后的正确答案：" + finalAns
+                    + "\n\n上一版生成的步骤有下面的问题，请逐条修正后重新输出完整 JSON（含 answer 与 steps）：\n"
                     + issues;
         }
-        // 3 轮都改不对：不再让用户反复重试，本地按题干 + 正确答案构造一条必然成立的步骤。
-        // 兜底步骤走的还是同一套复算规则（verify / finalAnswerIssue），保证展示出来的一定正确。
-        JSONArray fb = fallbackSteps(q.optString("stem"), answer);
-        if (fb != null && fb.length() > 0 && stepsIssue(fb, answer).isEmpty()) {
+        // 3 轮都改不对：本地按题干 + 正确答案构造一条必然成立的步骤
+        JSONArray fb = fallbackSteps(q.optString("stem"), finalAns);
+        if (fb != null && fb.length() > 0 && stepsIssue(fb, finalAns).isEmpty()) {
             log("解析步骤 3 轮未过，已用本地兜底构造正确步骤");
-            return fb;
+            JSONObject out = new JSONObject();
+            try {
+                out.put("answer", finalAns);
+                out.put("steps", fb);
+            } catch (Exception ignored) { }
+            return out;
         }
         throw new Exception("步骤复算仍不一致：" + cut(lastIssues, 160));
     }
@@ -382,6 +690,170 @@ public class Model {
         return s;
     }
 
+    /* ---------------- 本地求解：口算结果 / 含□等式求□ ---------------- */
+
+    /**
+     * 本地按题干求正确答案：
+     *  - 含一个□的等式：解出□的值（如 (420-168)÷□÷2=3 → 42）；
+     *  - 以等号结尾的口算：直接算出结果（如 8-0.7= → 7.3）。
+     * 只做不含字母、只有一个未知数的四则运算；算不了返回 null 交给模型。
+     * 结果一定代回原式验算过，保证正确。
+     */
+    public static String localAnswer(String stemRaw) {
+        String stem = normExpr(stemRaw);
+        if (stem.isEmpty()) return null;
+        if (stem.indexOf('□') >= 0) {
+            if (countChar(stem, '□') != 1) return null;
+            Double x = solveBlank(stem);
+            return x == null ? null : fmt(x);
+        }
+        if (stem.endsWith("=") && stem.lastIndexOf('=') == stem.length() - 1 && stem.length() > 1) {
+            Double v = eval(stem.substring(0, stem.length() - 1));
+            return v == null ? null : fmt(v);
+        }
+        return null;
+    }
+
+    static int countChar(String s, char c) {
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) if (s.charAt(i) == c) n++;
+        return n;
+    }
+
+    /** 解含一个□的等式（支持链式等式，如 □×8=32+79=111）。返回 null 表示非线性/含字母/算不了。 */
+    static Double solveBlank(String stem) {
+        try {
+            String[] segs = stem.split("=");
+            if (segs.length < 2) return null;
+            Rat left = new RatParser(segs[0]).parseAll();
+            Rat right = new RatParser(segs[1]).parseAll();
+            if (left == null || right == null) return null;
+            // left = right → left.num*right.den - right.num*left.den = 0
+            double[] pL = mulQuad(left.na, left.nb, right.da, right.db);
+            double[] pR = mulQuad(right.na, right.nb, left.da, left.db);
+            double c2 = pL[0] - pR[0], c1 = pL[1] - pR[1], c0 = pL[2] - pR[2];
+            double scale = Math.max(1, Math.max(Math.abs(c2), Math.max(Math.abs(c1), Math.abs(c0))));
+            if (Math.abs(c2) > 1e-9 * scale) return null;    // 出现 x²，非线性
+            if (Math.abs(c1) < 1e-12 * scale) return null;   // 无解或恒等
+            double x = -c0 / c1;
+            if (Double.isNaN(x) || Double.isInfinite(x) || Math.abs(x) > 1e9) return null;
+            // 代回所有段（含链式等式）逐段验算
+            String xs = fmt(x);
+            Double prev = null;
+            for (String seg : segs) {
+                Double v = eval(seg.replace("□", xs));
+                if (v == null) return null;
+                if (prev != null && !numClose(prev, v)) return null;
+                prev = v;
+            }
+            return x;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 有理线性表达式 (na*x+nb)/(da*x+db)，x 为 □。 */
+    static class Rat {
+        final double na, nb, da, db;
+        Rat(double na, double nb, double da, double db) {
+            this.na = na; this.nb = nb; this.da = da; this.db = db;
+        }
+        static Rat constant(double v) { return new Rat(0, v, 0, 1); }
+        static Rat variable() { return new Rat(1, 0, 0, 1); }
+    }
+
+    /** (a1 x+b1)(a2 x+b2) 的二次项非零则返回 null（超出有理线性范围）。 */
+    static double[] mulLinear(double a1, double b1, double a2, double b2) {
+        if (Math.abs(a1 * a2) > 1e-12) return null;
+        return new double[]{a1 * b2 + a2 * b1, b1 * b2};
+    }
+
+    static double[] mulQuad(double a1, double b1, double a2, double b2) {
+        return new double[]{a1 * a2, a1 * b2 + a2 * b1, b1 * b2};
+    }
+
+    static Rat ratAdd(Rat x, Rat y, int sign) {
+        double[] p1 = mulLinear(x.na, x.nb, y.da, y.db);
+        double[] p2 = mulLinear(y.na, y.nb, x.da, x.db);
+        double[] den = mulLinear(x.da, x.db, y.da, y.db);
+        if (p1 == null || p2 == null || den == null) return null;
+        return new Rat(p1[0] + sign * p2[0], p1[1] + sign * p2[1], den[0], den[1]);
+    }
+
+    static Rat ratMul(Rat x, Rat y, boolean divide) {
+        double[] n, d;
+        if (divide) {
+            n = mulLinear(x.na, x.nb, y.da, y.db);
+            d = mulLinear(x.da, x.db, y.na, y.nb);
+        } else {
+            n = mulLinear(x.na, x.nb, y.na, y.nb);
+            d = mulLinear(x.da, x.db, y.da, y.db);
+        }
+        if (n == null || d == null) return null;
+        if (Math.abs(d[0]) < 1e-12 && Math.abs(d[1]) < 1e-12) return null;
+        return new Rat(n[0], n[1], d[0], d[1]);
+    }
+
+    static class RatParser {
+        final String s;
+        int p = 0;
+        RatParser(String s) { this.s = s; }
+
+        Rat parseAll() {
+            if (s == null || s.isEmpty()) return null;
+            Rat r = expr();
+            return (r == null || p != s.length()) ? null : r;
+        }
+
+        Rat expr() {
+            Rat v = term();
+            if (v == null) return null;
+            while (p < s.length()) {
+                char c = s.charAt(p);
+                if (c == '+') { p++; Rat r = term(); if (r == null) return null; v = ratAdd(v, r, 1); }
+                else if (c == '-') { p++; Rat r = term(); if (r == null) return null; v = ratAdd(v, r, -1); }
+                else break;
+                if (v == null) return null;
+            }
+            return v;
+        }
+
+        Rat term() {
+            Rat v = factor();
+            if (v == null) return null;
+            while (p < s.length()) {
+                char c = s.charAt(p);
+                if (c == '*') { p++; Rat r = factor(); if (r == null) return null; v = ratMul(v, r, false); }
+                else if (c == '/') { p++; Rat r = factor(); if (r == null) return null; v = ratMul(v, r, true); }
+                else break;
+                if (v == null) return null;
+            }
+            return v;
+        }
+
+        Rat factor() {
+            if (p >= s.length()) return null;
+            char c = s.charAt(p);
+            if (c == '-') { p++; Rat r = factor(); if (r == null) return null; return ratAdd(Rat.constant(0), r, -1); }
+            if (c == '+') { p++; return factor(); }
+            if (c == '(') {
+                p++;
+                Rat r = expr();
+                if (r == null || p >= s.length() || s.charAt(p) != ')') return null;
+                p++;
+                return r;
+            }
+            if (c == '□') { p++; return Rat.variable(); }
+            if (Character.isDigit(c) || c == '.') {
+                int st = p;
+                while (p < s.length() && (Character.isDigit(s.charAt(p)) || s.charAt(p) == '.')) p++;
+                try { return Rat.constant(Double.parseDouble(s.substring(st, p))); }
+                catch (Exception e) { return null; }
+            }
+            return null;
+        }
+    }
+
     /**
      * 本地验算：把学生答案代入题干算式，验证等式是否成立。
      * 只处理能本地可靠计算的题（口算、竖式带余、含□填空）；处理不了返回 null 交给模型。
@@ -409,8 +881,9 @@ public class Model {
         }
 
         // ② 构造等式：含□就代入学生答案；末尾等号（口算）就把答案补上
+        boolean hasBlank = stem.indexOf('□') >= 0;
         String eq;
-        if (stem.indexOf('□') >= 0) {
+        if (hasBlank) {
             String av = ans;
             Double num = numValue(ans);
             if (num != null) av = fmt(num);
@@ -422,6 +895,10 @@ public class Model {
         }
         if (eq.indexOf('=') < 0) return null;
 
+        // 含□题的标准答案是「□ 里应填的值」，必须本地解出来；
+        // 不能把学生答案代进去算出的等式值当标准答案（那会把解析带到错误答案上）。
+        String solved = hasBlank ? localAnswer(stemRaw) : null;
+
         // ③ 链式等式逐段求值，每段都要相等（如 32+79=111=111）
         String[] segs = eq.split("=");
         Double prev = null;
@@ -429,11 +906,18 @@ public class Model {
             if (seg.isEmpty()) return null;
             Double v = eval(seg);
             if (v == null) return null;   // 有算不出来的段 → 交模型，不硬判
-            if (prev != null && Math.abs(v - prev) > 5e-3 + 1e-6 * Math.max(Math.abs(v), Math.abs(prev)))
-                return new LocalResult("wrong", fmt(prev), "本地验算：等式两边不相等");
+            if (prev != null && !numClose(v, prev)) {
+                String ref;
+                if (hasBlank) ref = solved == null ? "" : solved;
+                else ref = fmt(prev);
+                return new LocalResult("wrong", ref, "本地验算：等式两边不相等");
+            }
             prev = v;
         }
-        return new LocalResult("right", fmt(prev), "本地验算：等式成立");
+        String ref;
+        if (hasBlank) ref = solved == null ? ans : solved;
+        else ref = fmt(prev);
+        return new LocalResult("right", ref, "本地验算：等式成立");
     }
 
     static String cut(String s) { return cut(s, 120); }
@@ -700,29 +1184,31 @@ public class Model {
         }
     }
 
-    /** 最后一步的结果与已知正确答案不一致时返回说明（只有两边都是纯数值时才判断）。 */
+    /** 步骤里是否得出了与已知正确答案一致的结果；没有则返回说明（只有两边都是纯数值时才判断）。 */
     public static String finalAnswerIssue(JSONArray steps, String answer) {
         if (steps == null || answer == null || answer.trim().isEmpty()) return null;
         Double target = numValue(answer);
         if (target == null) return null;
-        JSONObject last = null;
+        String lastNum = null;
         for (int i = 0; i < steps.length(); i++) {
             JSONObject s = steps.optJSONObject(i);
-            if (s != null) last = s;
+            if (s == null) continue;
+            Double got = numValue(s.optString("result", ""));
+            String shown = s.optString("result", "");
+            if (got == null) {
+                String expr = s.optString("expr", "");
+                int eq = expr.lastIndexOf('=');
+                if (eq >= 0 && eq < expr.length() - 1) {
+                    got = numValue(expr.substring(eq + 1));
+                    shown = expr.substring(eq + 1);
+                }
+            }
+            if (got == null) continue;
+            lastNum = shown.trim();
+            if (numClose(got, target)) return null;
         }
-        if (last == null) return null;
-        String res = last.optString("result", "");
-        Double got = numValue(res);
-        if (got == null) {
-            String expr = last.optString("expr", "");
-            int eq = expr.lastIndexOf('=');
-            if (eq >= 0 && eq < expr.length() - 1) got = numValue(expr.substring(eq + 1));
-        }
-        if (got != null && !numClose(got, target)) {
-            String shown = res.trim().isEmpty() ? last.optString("expr", "") : res;
-            return "最后一步结果「" + cut(shown, 40) + "」与正确答案「" + answer + "」不一致";
-        }
-        return null;
+        if (lastNum == null) return null;
+        return "步骤里没有得出与正确答案「" + answer + "」一致的结果（最后算出的是「" + lastNum + "」）";
     }
 
     /** 检查整组步骤：返回每一处复算/终值问题；空串表示全部通过。 */
@@ -939,8 +1425,7 @@ public class Model {
         if (use != null) {
             callIn = use.optLong("prompt_tokens");
             callOut = use.optLong("completion_tokens");
-            tokIn += callIn;
-            tokOut += callOut;
+            addUsage(callIn, callOut);
         }
         log("RESP " + ms + "ms in=" + callIn + " out=" + callOut + " " + cut(resp, 700));
         JSONArray ch = j.optJSONArray("choices");
@@ -968,7 +1453,7 @@ public class Model {
 
     public static void setLogFile(File f) { logFile = f; }
 
-    static void log(String msg) {
+    static synchronized void log(String msg) {
         try {
             String line = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.CHINA)
                     .format(new java.util.Date()) + " " + msg + "\n";

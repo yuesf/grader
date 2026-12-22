@@ -20,6 +20,14 @@ grader-diag.txt
 # 一次性补丁脚本
 patch_*.py
 
+# 调试截图（不入库）
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+!res/**/*.png
+
 # 系统
 .DS_Store
 Thumbs.db
