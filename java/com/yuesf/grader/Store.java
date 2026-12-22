@@ -22,10 +22,11 @@ import java.util.List;
  */
 public class Store {
 
-    static final String[] CFG_KEYS = {"apiBase", "apiKey", "modelVision", "modelText"};
+    static final String[] CFG_KEYS = {"apiBase", "apiKey", "modelVision", "modelText", "gradeMode"};
 
     private final SharedPreferences sp;
     private final File recordsDir;
+    private final File qRecordsDir;
     public final File pagesDir;
     private final File cfgFile;
     private final File cfgBackup;
@@ -37,6 +38,8 @@ public class Store {
         sp = c.getSharedPreferences("grader", Context.MODE_PRIVATE);
         recordsDir = new File(c.getFilesDir(), "records");
         if (!recordsDir.exists()) recordsDir.mkdirs();
+        qRecordsDir = new File(c.getFilesDir(), "qrecords");
+        if (!qRecordsDir.exists()) qRecordsDir.mkdirs();
         pagesDir = new File(c.getFilesDir(), "pages");
         if (!pagesDir.exists()) pagesDir.mkdirs();
         cfgFile = new File(c.getFilesDir(), "config.json");
@@ -76,6 +79,8 @@ public class Store {
             }
             int lc = o.optInt("launchCount", 0);
             if (lc > 0) cfg.put("launchCount", lc);
+            String ml = o.optString("modelList", "");
+            if (!ml.isEmpty()) cfg.put("modelList", ml);
             return true;
         } catch (Exception e) {
             return false;
@@ -130,8 +135,65 @@ public class Store {
     public String modelVision() { return get("modelVision", "MiniMax-M4"); }
     public String modelText() { return get("modelText", "MiniMax-M4"); }
 
+    /**
+     * 批改模式：
+     * ultra    极速：读图+求解+判分一次视觉调用完成（可并行分条），目标 3~5 秒，最省 token；
+     * fast     均衡：先识别，再把求解与判分合并成一次请求；
+     * standard 标准：识别 → 独立求解 → 本地比对 → 批量裁决，最稳也最慢。
+     */
+    public String gradeMode() {
+        String m = get("gradeMode", "");
+        if ("ultra".equals(m) || "fast".equals(m) || "standard".equals(m)) return m;
+        return "ultra";
+    }
+
+    public void setGradeMode(String m) {
+        put("gradeMode", "ultra".equals(m) ? "ultra" : "fast".equals(m) ? "fast" : "standard");
+    }
+
+    public boolean ultraMode() { return "ultra".equals(gradeMode()); }
+    public boolean fastMode() { return "fast".equals(gradeMode()); }
+
     public boolean hasApi() {
         return !apiBase().isEmpty() && !apiKey().isEmpty();
+    }
+
+    /* ---------- 配置导出 / 导入（换机或卸载重装后用） ---------- */
+
+    /** 应用私有目录，放配置、记录、原图这些本机数据。 */
+    public File filesDir() { return cfgFile.getParentFile(); }
+
+    public String exportJson() {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("app", "拍照阅卷");
+            o.put("version", 1);
+            o.put("exportedAt", System.currentTimeMillis());
+            for (String k : CFG_KEYS) o.put(k, cfg.optString(k, ""));
+            o.put("modelList", cfg.optString("modelList", "[]"));
+        } catch (Exception ignored) { }
+        return o.toString();
+    }
+
+    /** 导入配置：只覆盖文件里有的非空字段；返回导入的摘要，格式不对抛异常。 */
+    public String importJson(String text) throws Exception {
+        JSONObject o = new JSONObject(text);
+        if (!o.has("apiBase") && !o.has("apiKey") && !o.has("modelVision")) {
+            throw new Exception("这不是拍照阅卷导出的配置文件");
+        }
+        for (String k : CFG_KEYS) {
+            String v = o.optString(k, "");
+            if (!v.isEmpty()) cfg.put(k, v);
+        }
+        String ml = o.optString("modelList", "");
+        if (!ml.isEmpty()) {
+            new JSONArray(ml);   // 校验是合法 JSON，避免坏数据写进去
+            cfg.put("modelList", ml);
+        }
+        saveAll();
+        return "接口 " + apiBase() + "\nKey " + (apiKey().isEmpty() ? "未导入" : "已导入 " + apiKey().length() + " 位")
+                + "\n识图 " + modelVision() + " · 文本 " + modelText()
+                + "\n批改模式 " + ("fast".equals(gradeMode()) ? "快速" : "标准");
     }
 
     /** 拉取到的模型候选列表，跟着配置一起落盘，重启后下拉不为空。 */
@@ -169,6 +231,7 @@ public class Store {
                         .format(new java.util.Date(cfgFile.lastModified()));
         } catch (Exception ignored) { }
         return "启动第 " + launchCount() + " 次"
+                + "\n批改模式：" + ("fast".equals(gradeMode()) ? "快速" : "标准")
                 + "\n配置文件：" + (cfgFile.exists() ? cfgFile.length() + " 字节" : "不存在")
                 + "，写入于 " + t
                 + "\n备份文件：" + (cfgBackup.exists() ? cfgBackup.length() + " 字节" : "不存在")
@@ -212,6 +275,86 @@ public class Store {
         }
     }
 
+    /* ---------- 题目级记录（为评测预留，逐题独立落盘） ---------- */
+
+    /** 题目级记录目录。 */
+    public File qRecordsDir() { return qRecordsDir; }
+
+    /** 单题的记录文件：qrecords/<卷号>_<题号>.json */
+    public File qRecordFile(String recordId, int no) {
+        return new File(qRecordsDir, recordId + "_q" + no + ".json");
+    }
+
+    /**
+     * 逐题落盘：题号、题干、学生作答、标准答案及来源、框坐标、判定、置信度、
+     * 判分依据、错因、解析步骤与逐步校验结果，一个文件一题。
+     * 返回成功写入的题数。
+     */
+    public int saveQuestionRecords(String recordId, JSONArray questions) {
+        if (questions == null) return 0;
+        int n = 0;
+        for (int i = 0; i < questions.length(); i++) {
+            JSONObject q = questions.optJSONObject(i);
+            if (q == null) continue;
+            try {
+                JSONObject one = new JSONObject();
+                one.put("record_id", recordId);
+                one.put("no", q.optInt("no"));
+                one.put("stem", q.optString("stem"));
+                one.put("student_answer", q.optString("student_answer"));
+                one.put("ref_answer", q.optString("ref_answer"));
+                one.put("ref_source", q.optString("ref_source"));
+                one.put("box", q.optJSONObject("box"));
+                one.put("type", q.optString("type"));
+                one.put("verdict", q.optString("verdict"));
+                one.put("confidence", q.optDouble("confidence"));
+                one.put("basis", q.optString("basis"));
+                one.put("reason", q.optString("reason"));
+                one.put("error_type", q.optString("error_type"));
+                one.put("error_step", q.optInt("error_step"));
+                one.put("process_ok", q.optBoolean("process_ok", true));
+                one.put("key_points", q.optJSONArray("key_points"));
+                one.put("missing_points", q.optJSONArray("missing_points"));
+                one.put("locate_failed", q.optBoolean("locate_failed", false));
+                one.put("locate_reason", q.optString("locate_reason"));
+                one.put("data_complete", q.optBoolean("data_complete", false));
+                one.put("incomplete_reason", q.optString("incomplete_reason"));
+                one.put("steps", q.optJSONArray("steps"));
+
+                File f = qRecordFile(recordId, q.optInt("no"));
+                FileOutputStream fos = new FileOutputStream(f);
+                fos.write(one.toString().getBytes("utf-8"));
+                fos.flush();
+                fos.getFD().sync();
+                fos.close();
+                n++;
+            } catch (Exception ignored) {
+                // 单题落盘失败不阻断整卷，记录里已标 data_complete
+            }
+        }
+        return n;
+    }
+
+    /** 读取某份卷子的全部题目级记录。 */
+    public List<JSONObject> listQuestionRecords(String recordId) {
+        List<JSONObject> out = new ArrayList<>();
+        File[] fs = qRecordsDir.listFiles();
+        if (fs == null) return out;
+        for (File f : fs) {
+            if (!f.getName().startsWith(recordId + "_q")) continue;
+            try {
+                out.add(new JSONObject(read(f)));
+            } catch (Exception ignored) {
+            }
+        }
+        Collections.sort(out, new Comparator<JSONObject>() {
+            public int compare(JSONObject a, JSONObject b) {
+                return Integer.compare(a.optInt("no"), b.optInt("no"));
+            }
+        });
+        return out;
+    }
+
     public List<JSONObject> listRecords() {
         List<JSONObject> out = new ArrayList<>();
         File[] fs = recordsDir.listFiles();
@@ -240,8 +383,16 @@ public class Store {
                     if (f.exists()) f.delete();
                 }
             }
-            File rf = recordFile(rec.getString("id"));
+            String id = rec.getString("id");
+            File rf = recordFile(id);
             if (rf.exists()) rf.delete();
+            // 题目级记录一起清掉，别留孤儿文件
+            File[] qs = qRecordsDir.listFiles();
+            if (qs != null) {
+                for (File f : qs) {
+                    if (f.getName().startsWith(id + "_q")) f.delete();
+                }
+            }
         } catch (Exception ignored) {
         }
     }

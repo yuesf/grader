@@ -9,11 +9,15 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.text.InputType;
 import android.view.Gravity;
@@ -44,7 +48,7 @@ import java.util.Map;
 
 public class MainActivity extends Activity implements Overlay.Listener {
 
-    static final int REQ_CAP = 11, REQ_PICK = 12;
+    static final int REQ_CAP = 11, REQ_PICK = 12, REQ_EXPORT = 21, REQ_IMPORT = 22;
 
     static final int C_BG = 0xFFF5F6F8, C_CARD = 0xFFFFFFFF, C_LINE = 0xFFE6E8EB;
     static final int C_TXT = 0xFF1B1F24, C_SUB = 0xFF6B7280;
@@ -64,14 +68,26 @@ public class MainActivity extends Activity implements Overlay.Listener {
     File currentImg;
     Uri captureUri;
     boolean busy = false;
+    JSONObject shownPaper;     // 已经交给 Overlay 的那份，用来避免重复解码/重置缩放
+    Bitmap shownBmp;
+    String explainErr = null;  // 解析失败原因，非空时解析页显示重试
 
     // 批改进度状态（选了图立刻显示图 + 进度，失败保留图并给原因）
     boolean grading = false;
-    String gradeStage = "";
+    volatile String gradeStage = "";
     String gradeErr = null;
-    File pendingImg = null;
+    volatile File pendingImg = null;
     Uri pendingUri = null;
     TextView stageTv = null;
+    String lastTiming = "";
+    // 同一张图重试时不重复识别：识别缓存放在 GradeJob（落盘），App 退出也不丢
+    // 已经展示过的任务 id，避免回 App 时又自动弹回上一份结果
+    String shownJobId = "";
+    // 阶段计时：每秒钟刷新“已 N 秒”，用户能看出卡在哪一步
+    final Handler ticker = new Handler(Looper.getMainLooper());
+    Runnable tickRun;
+    volatile long stageStart = 0;
+    volatile String stageBase = "";
 
     TextView tab0, tab1, tab2;
 
@@ -90,20 +106,130 @@ public class MainActivity extends Activity implements Overlay.Listener {
                 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 99);
         }
+        // 批改进度通知（前台服务需要）。用户拒绝也不影响批改，只是看不到常驻通知
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 98);
+        }
+        // 读相册图片（Android 13+ 用 READ_MEDIA_IMAGES，更早用 READ_EXTERNAL_STORAGE）
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.READ_MEDIA_IMAGES}, 97);
+        }
         buildUi();
+        restoreJob();
         render();
         try { Diag.dump(this, db); } catch (Exception ignored) { }
+        handleExternalImage(getIntent());
     }
 
-    /** 旧版本把 MiniMax 地址写死成已停用的 api.minimax.chat，启动时自动纠正为国内地址。 */
+    /**
+     * 外部传图：从别的 App 分享图片过来时直接开批。
+     * 收到的 intent 里带 data Uri（image/*），直接进入批改流程。
+     */
+    void handleExternalImage(Intent intent) {
+        if (intent == null) return;
+        // 两种来源：ACTION_SEND 用 EXTRA_STREAM，ACTION_VIEW/SEND 用 data Uri
+        Uri u = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+        if (u == null) u = intent.getData();
+        if (u == null) return;
+        String type = intent.getType();
+        if (type != null && !type.startsWith("image/")) return;
+        // 取 URI 的读权限：外部分享的图片权限是一次性的，
+        // 不持久化的话 Activity 一重建就读不到了。
+        try {
+            getContentResolver().takePersistableUriPermission(u,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Throwable ignored) {
+            // 非持久化授权（普通分享）拿不到就算了，至少这次能读
+        }
+        // 清掉 intent，避免返回时重复触发
+        intent.setData(null);
+        intent.removeExtra(Intent.EXTRA_STREAM);
+        if (!db.hasApi()) { toast("先到设置里配置模型"); tab = 2; render(); return; }
+        startGrade(u);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 回 App 时把上次没批完的任务捡回来：进度页继续显示，批完了直接进结果页
+        restoreJob();
+        if (grading) render();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleExternalImage(intent);
+    }
+
+    /**
+     * 从状态文件恢复「进行中的批改」。
+     * App 被杀掉重开、或者用户退出后再回来，都靠这里把进度接上。
+     */
+    void restoreJob() {
+        GradeJob j = GradeJob.load(db);
+        if (j == null) return;
+        if (!j.exists()) return;
+        // 这个任务的结果已经给用户看过了，别再自动弹回结果页
+        if (j.id.equals(shownJobId)) return;
+
+        File f = j.imgFile();
+        if (f != null && f.exists()) pendingImg = f;
+        if (j.uri != null && !j.uri.isEmpty()) pendingUri = Uri.parse(j.uri);
+
+        if ("running".equals(j.state)) {
+            // 状态是「进行中」，但服务可能已经不在了（进程被系统杀掉）
+            if (GradeService.isRunning()) {
+                grading = true;
+                gradeStage = j.stage;
+                stageBase = j.stage;
+                stageStart = j.stageStart;
+                gradeErr = null;
+            } else {
+                // 服务没了但任务还在：告诉用户可以重试，别假装还在跑
+                grading = false;
+                gradeErr = "上次批改被中断（App 被系统回收）。图片还在，点「重试这张」继续，"
+                        + "已识别结果会复用，不重复上传识别。";
+                gradeStage = j.stage;
+                stageBase = j.stage;
+                stageStart = j.stageStart;
+            }
+            return;
+        }
+
+        if ("failed".equals(j.state)) {
+            grading = false;
+            gradeErr = j.error == null || j.error.isEmpty() ? "上次批改失败" : j.error;
+            gradeStage = j.stage;
+            stageBase = j.stage;
+            stageStart = j.stageStart;
+            return;
+        }
+
+        // done：结果已经落盘了，去历史里找这条记录
+        grading = false;
+        gradeErr = null;
+        List<JSONObject> all = db.listRecords();
+        if (!all.isEmpty()) {
+            paper = all.get(0);
+            currentImg = null;
+        }
+    }
+
+    /** 纠正已知失效的 MiniMax 老域名；顺手补上漏写的 /v1。自定义地址不动。 */
     void migrateBase() {
         String b = db.apiBase();
         if (b == null || b.isEmpty()) return;
         String low = b.toLowerCase();
-        // MiniMax 官方国内地址是 api.minimax.cn，旧版写死过已停用/无法解析的域名
-        if (low.contains("minimax") && !low.contains("api.minimax.cn")) {
+        if (low.contains("minimax.chat") || low.contains("minimaxi")) {
             db.put("apiBase", "https://api.minimax.cn/v1");
+            return;
         }
+        String n = Model.normBase(b);
+        if (!n.equals(b)) db.put("apiBase", n);
     }
 
     /* ---------------- 基础 ---------------- */
@@ -261,6 +387,33 @@ public class MainActivity extends Activity implements Overlay.Listener {
         }
         body.addView(c);
 
+        // 批改模式：快速更省更快，标准求解更稳
+        final boolean fast = db.fastMode();
+        LinearLayout mc = card();
+        mc.addView(tv("批改模式", 15, C_TXT, true));
+        LinearLayout mrow = new LinearLayout(this);
+        mrow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mp0 = new LinearLayout.LayoutParams(0, -2, 1f);
+        mp0.rightMargin = dp(8);
+        mp0.topMargin = dp(8);
+        TextView bStd = button("标准", !fast ? C_BRAND : 0, !fast ? Color.WHITE : C_TXT, !fast);
+        bStd.setLayoutParams(mp0);
+        bStd.setOnClickListener(v -> { db.setGradeMode("standard"); render(); });
+        TextView bFast = button("快速", fast ? C_BRAND : 0, fast ? Color.WHITE : C_TXT, fast);
+        LinearLayout.LayoutParams mp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        mp1.topMargin = dp(8);
+        bFast.setLayoutParams(mp1);
+        bFast.setOnClickListener(v -> { db.setGradeMode("fast"); render(); });
+        mrow.addView(bStd);
+        mrow.addView(bFast);
+        mc.addView(mrow);
+        TextView mh = tv(fast
+                ? "当前：快速 —— 求解和判分合并成一次请求，更快、更省 token；拿不准的卷子可切「标准」。"
+                : "当前：标准 —— 独立求解后再判分，两步更稳；想更快更省可切「快速」。", 11, C_SUB, false);
+        mh.setPadding(0, dp(8), 0, 0);
+        mc.addView(mh);
+        body.addView(mc);
+
         List<JSONObject> all = db.listRecords();
         if (!all.isEmpty()) {
             LinearLayout t = card();
@@ -285,19 +438,24 @@ public class MainActivity extends Activity implements Overlay.Listener {
         scroll.setVisibility(View.GONE);
         overlayBox.setVisibility(View.VISIBLE);
 
-        File f = currentImg;
-        if (f == null) {
-            JSONArray imgs = paper.optJSONArray("imgs");
-            if (imgs != null && imgs.length() > 0) f = new File(imgs.optString(0));
+        // 同一份卷子反复 render（比如从解析页返回）不再重新解码，也不重置缩放
+        if (shownPaper != paper || shownBmp == null) {
+            File f = currentImg;
+            if (f == null) {
+                JSONArray imgs = paper.optJSONArray("imgs");
+                if (imgs != null && imgs.length() > 0) f = new File(imgs.optString(0));
+            }
+            Bitmap bm = f != null && f.exists() ? decode(f, 2600) : null;
+            if (bm == null) {
+                toast("原图丢失");
+                paper = null;
+                render();
+                return;
+            }
+            shownPaper = paper;
+            shownBmp = bm;
+            overlay.setPaper(bm, paper);
         }
-        Bitmap bm = f != null && f.exists() ? BitmapFactory.decodeFile(f.getAbsolutePath()) : null;
-        if (bm == null) {
-            toast("原图丢失");
-            paper = null;
-            render();
-            return;
-        }
-        overlay.setPaper(bm, paper);
 
         // 顶部工具条
         overlayBox.removeAllViews();
@@ -313,7 +471,16 @@ public class MainActivity extends Activity implements Overlay.Listener {
 
         TextView back = tv("‹ 返回", 13, Color.WHITE, true);
         back.setPadding(0, dp(4), dp(12), dp(4));
-        back.setOnClickListener(v -> { paper = null; currentImg = null; render(); });
+        back.setOnClickListener(v -> {
+            paper = null;
+            currentImg = null;
+            shownPaper = null;
+            shownBmp = null;
+            // 任务已经看过并退出了：清掉状态文件，回 App 不会再弹回来
+            new GradeJob(db).clear(db);
+            shownJobId = "";
+            render();
+        });
         bar.addView(back);
 
         bar.addView(tv(paper.optInt("right") + " 对 · " + paper.optInt("wrong") + " 错"
@@ -330,6 +497,22 @@ public class MainActivity extends Activity implements Overlay.Listener {
         bar.addView(toggle);
 
         overlayBox.addView(bar);
+
+        // 底部耗时/用量：一眼看出慢在哪一段
+        long totalMs = paper.optLong("ms_total");
+        if (totalMs > 0) {
+            String infoText = timingText(totalMs, paper.optLong("ms_recog"), paper.optLong("ms_solve"),
+                    paper.optLong("ms_judge"), paper.optLong("tokens_in") + paper.optLong("tokens_out"))
+                    + ("fast".equals(paper.optString("grade_mode")) ? " · 快速" : "");
+            TextView info = tv(infoText, 11, Color.WHITE, false);
+            info.setBackgroundColor(0xCC000000);
+            info.setPadding(dp(8), dp(5), dp(8), dp(5));
+            FrameLayout.LayoutParams ip = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
+            ip.leftMargin = dp(8);
+            ip.bottomMargin = dp(8);
+            info.setLayoutParams(ip);
+            overlayBox.addView(info);
+        }
     }
 
     void openRecord(JSONObject rec) {
@@ -379,51 +562,42 @@ public class MainActivity extends Activity implements Overlay.Listener {
         c2.addView(tv("解题步骤", 14, C_TXT, true));
 
         JSONArray steps = q.optJSONArray("steps");
+        // 渲染前按当前规则重算一遍：复算不通过（或终值不等于正确答案）的旧步骤不再「隐藏了事」，
+        // 而是丢弃并重新生成，确保解析页展示的每一步都是经过复算的正确步骤。
+        reverify(steps, q.optString("ref_answer"));
+        if (hasFailedSteps(steps)) {
+            try { q.remove("steps"); } catch (Exception ignored) { }
+            steps = null;
+        }
         if (steps == null || steps.length() == 0) {
-            c2.addView(tv("正在生成解题步骤…", 13, C_SUB, false));
+            if (explainErr != null) {
+                TextView e = tv("解析失败：" + explainErr, 13, C_BAD, false);
+                e.setPadding(0, dp(8), 0, 0);
+                c2.addView(e);
+                TextView retry = button("重试", C_BRAND, Color.WHITE, true);
+                LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
+                rp.topMargin = dp(10);
+                retry.setLayoutParams(rp);
+                retry.setOnClickListener(v -> { explainErr = null; render(); });
+                c2.addView(retry);
+            } else {
+                c2.addView(tv("正在生成解题步骤…", 13, C_SUB, false));
+                if (!busy) generateSteps(q);
+            }
             body.addView(c2);
-            if (!busy) generateSteps(q);
             return;
         }
 
-        int shown = q.optInt("showSteps", 1);
         int visible = 0;
         for (int i = 0; i < steps.length(); i++) {
             JSONObject s = steps.optJSONObject(i);
             if (s == null) continue;
-            if ("false".equals(String.valueOf(s.opt("verified")))) continue; // 校验未过不展示
-            if (visible >= shown) break;
+            if ("false".equals(String.valueOf(s.opt("verified")))) continue; // 复算未过的旧步骤不走这里
+            // 所有通过校验的步骤一次性展示，不再需要点「下一步」
             c2.addView(stepRow(visible + 1, s.optString("desc"), s.optString("expr"), s.optString("result")));
             visible++;
         }
 
-        int totalOk = 0;
-        for (int i = 0; i < steps.length(); i++) {
-            JSONObject s = steps.optJSONObject(i);
-            if (s != null && !"false".equals(String.valueOf(s.opt("verified")))) totalOk++;
-        }
-        int hidden = steps.length() - totalOk;
-        if (hidden > 0) {
-            TextView h = tv("有 " + hidden + " 步未通过复算校验，已隐藏", 11, C_WARN, false);
-            h.setPadding(0, dp(8), 0, 0);
-            c2.addView(h);
-        }
-
-        if (visible < totalOk) {
-            TextView more = button("下一步（还有 " + (totalOk - visible) + " 步）", C_BRAND, Color.WHITE, true);
-            LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(-1, -2);
-            mp.topMargin = dp(10);
-            more.setLayoutParams(mp);
-            more.setOnClickListener(v -> {
-                try { q.put("showSteps", shown + 1); } catch (Exception ignored) { }
-                render();
-            });
-            c2.addView(more);
-        } else {
-            TextView done = tv("已展示全部 " + totalOk + " 步", 12, C_SUB, false);
-            done.setPadding(0, dp(8), 0, 0);
-            c2.addView(done);
-        }
         body.addView(c2);
     }
 
@@ -446,44 +620,75 @@ public class MainActivity extends Activity implements Overlay.Listener {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
         col.addView(tv(desc, 14, C_TXT, false));
-        if (!expr.isEmpty()) col.addView(tv(expr + (result.isEmpty() ? "" : " = " + result), 13, C_SUB, false));
+        if (!expr.isEmpty()) {
+            String line = (result.isEmpty() || expr.contains("=")) ? expr : expr + " = " + result;
+            col.addView(tv(line, 13, C_SUB, false));
+        }
         row.addView(col);
         return row;
     }
 
+    /** 对（可能来自缓存的）步骤重新做符号复算：校验规则升级后旧记录也能受益。 */
+    void reverify(JSONArray steps, String answer) {
+        if (steps == null) return;
+        for (int i = 0; i < steps.length(); i++) {
+            JSONObject s = steps.optJSONObject(i);
+            if (s == null) continue;
+            Boolean ok = Model.verify(s.optString("expr"), s.optString("result"));
+            try { s.put("verified", ok == null ? "unknown" : String.valueOf(ok)); }
+            catch (Exception ignored) { }
+        }
+        // 最后一步结果必须等于已知正确答案（仅当两边都是纯数值时可校验）
+        if (Model.finalAnswerIssue(steps, answer) != null) {
+            for (int i = steps.length() - 1; i >= 0; i--) {
+                JSONObject s = steps.optJSONObject(i);
+                if (s != null) {
+                    try { s.put("verified", "false"); } catch (Exception ignored) { }
+                    break;
+                }
+            }
+        }
+    }
+
+    boolean hasFailedSteps(JSONArray steps) {
+        if (steps == null) return false;
+        for (int i = 0; i < steps.length(); i++) {
+            JSONObject s = steps.optJSONObject(i);
+            if (s != null && "false".equals(String.valueOf(s.opt("verified")))) return true;
+        }
+        return false;
+    }
+
     void generateSteps(final JSONObject q) {
-        if (!db.hasApi()) { toast("未配置模型"); return; }
+        if (!db.hasApi()) {
+            explainErr = "未配置模型，请到「设置」填写接口与 Key";
+            render();
+            return;
+        }
         busy = true;
         new Thread(() -> {
             String err = null;
             JSONArray steps = null;
             try {
                 steps = Model.explain(db, q, q.optString("ref_answer"));
-                if (steps != null) {
-                    for (int i = 0; i < steps.length(); i++) {
-                        JSONObject s = steps.getJSONObject(i);
-                        Boolean ok = Model.verify(s.optString("expr"), s.optString("result"));
-                        s.put("verified", ok == null ? "unknown" : String.valueOf(ok));
-                    }
-                }
-            } catch (Exception e) {
-                err = e.getMessage();
+                reverify(steps, q.optString("ref_answer"));
+                if (hasFailedSteps(steps)) throw new Exception("生成的步骤仍未通过复算校验，请重试");
+            } catch (Throwable e) {
+                err = msg(e);
             }
             final JSONArray st = steps;
             final String em = err;
             runOnUiThread(() -> {
                 busy = false;
                 if (st == null || st.length() == 0) {
-                    new AlertDialog.Builder(this)
-                            .setTitle("解析失败")
-                            .setMessage("没能生成解题步骤：\n" + (em == null ? "模型没有返回步骤" : em))
-                            .setPositiveButton("知道了", null)
-                            .show();
+                    explainErr = em == null ? "模型没有返回步骤" : em;
+                    render();
                     return;
                 }
+                explainErr = null;
                 try {
                     q.put("steps", st);
-                    q.put("showSteps", 1);
+                    q.remove("showSteps"); // 旧记录里的分步状态不再使用
                     saveCurrent();
                 } catch (Exception ignored) { }
                 render();
@@ -526,32 +731,173 @@ public class MainActivity extends Activity implements Overlay.Listener {
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (res != RESULT_OK) return;
+        if (req == REQ_EXPORT) {
+            Uri out = data == null ? null : data.getData();
+            if (out == null) { toast("没有拿到导出位置"); return; }
+            try {
+                java.io.OutputStream os = getContentResolver().openOutputStream(out, "wt");
+                if (os == null) throw new Exception("无法打开导出文件");
+                os.write(db.exportJson().getBytes("UTF-8"));
+                os.flush();
+                os.close();
+                toast("配置已导出（含 API Key，请妥善保管）");
+            } catch (Exception e) {
+                dialog("导出失败", msg(e));
+            }
+            return;
+        }
+        if (req == REQ_IMPORT) {
+            Uri in = data == null ? null : data.getData();
+            if (in == null) { toast("没有选中配置文件"); return; }
+            try {
+                InputStream is = getContentResolver().openInputStream(in);
+                if (is == null) throw new Exception("无法打开配置文件");
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+                is.close();
+                String summary = db.importJson(new String(bos.toByteArray(), "UTF-8"));
+                modelIds.clear();
+                tab = 2;
+                render();
+                dialog("配置已导入", summary);
+            } catch (Exception e) {
+                dialog("导入失败", e.getMessage() == null ? "文件格式不对" : e.getMessage());
+            }
+            return;
+        }
         Uri uri = req == REQ_CAP ? captureUri : (data == null ? null : data.getData());
         if (uri == null) { toast("没有拿到图片"); return; }
         startGrade(uri);
     }
 
-    /** 进入批改：立刻切到进度页，先显示照片，再逐步报阶段。 */
+    /** 进入批改：先把图压好落盘，再交给前台服务去跑（Activity 退出不影响）。 */
     void startGrade(Uri uri) {
-        if (grading) { toast("正在批改，请稍等"); return; }
-        pendingUri = uri;
-        pendingImg = null;
+        if (grading || GradeService.isRunning()) { toast("正在批改，请稍等"); return; }
         gradeErr = null;
-        gradeStage = "正在读取图片…";
-        grading = true;
-        stageTv = null;
+        lastTiming = "";
         paper = null;
         tab = 0;
-        render();
-        new Thread(() -> grade(uri)).start();
+        // 先把图片落到应用私有目录：服务要独立于 Activity 拿到这张图
+        final Uri src = uri;
+        new Thread(() -> {
+            String err = null;
+            File img = null;
+            try {
+                img = saveImage(src);
+            } catch (Throwable e) {
+                err = "读取图片失败：" + Grader.msg(e);
+            }
+            final File f = img;
+            final String e2 = err;
+            if (e2 != null || f == null) {
+                runOnUiThread(() -> {
+                    gradeErr = e2 == null ? "读取图片失败" : e2;
+                    grading = false;
+                    render();
+                });
+                return;
+            }
+            // 图片压好后立刻启动前台服务——这一步不能依赖 Activity 还在，
+            // 否则用户在这几百毫秒里退出 App，批改就永远不会开始。
+            String jobId = "j" + System.currentTimeMillis();
+            GradeService.start(this, f.getAbsolutePath(), src.toString(), jobId);
+            runOnUiThread(() -> {
+                currentImg = f;
+                pendingImg = f;
+                pendingUri = src;
+                grading = true;
+                gradeStage = "正在读取图片…";
+                stageBase = gradeStage;
+                stageStart = System.currentTimeMillis();
+                stopTicker();
+                render();
+            });
+        }).start();
     }
 
     /** 后台线程更新阶段文案，只改文字，不整页重绘。 */
     void setStage(final String s) {
+        stageBase = s;
+        stageStart = System.currentTimeMillis();
+        gradeStage = s;
         runOnUiThread(() -> {
-            gradeStage = s;
-            if (stageTv != null) stageTv.setText(s);
+            if (stageTv != null) stageTv.setText(stageLabel());
         });
+    }
+
+    /** 当前阶段文案：超过 3 秒附带已用时，避免用户以为卡死。 */
+    String stageLabel() {
+        long s = (System.currentTimeMillis() - stageStart) / 1000;
+        return s >= 3 ? stageBase + "（已 " + s + " 秒）" : stageBase;
+    }
+
+    /**
+ * 进度轮询：每秒读一次状态文件。
+ * 批改跑在前台服务里，Activity 只是个观察者——这样 Activity 被销毁也不影响批改，
+ * 用户回到 App 时读到的就是最新的阶段。
+ */
+    void startTicker() {
+        stopTicker();
+        tickRun = new Runnable() {
+            public void run() {
+                if (!grading) return;
+                pollJob();
+                ticker.postDelayed(this, 1000);
+            }
+        };
+        ticker.postDelayed(tickRun, 1000);
+    }
+
+    /** 读状态文件刷新阶段文案；发现批完或失败就切到结果页/失败页。 */
+    void pollJob() {
+        GradeJob j = GradeJob.load(db);
+        if (j == null) return;
+        if (!"running".equals(j.state)) {
+            // 批完了或者失败了
+            if ("done".equals(j.state)) {
+                List<JSONObject> all = db.listRecords();
+                if (!all.isEmpty()) {
+                    paper = all.get(0);
+                    currentImg = null;
+                    grading = false;
+                    gradeErr = null;
+                    shownPaper = null;
+                    shownBmp = null;
+                    shownJobId = j.id;
+                    tab = 0;
+                    render();
+                    return;
+                }
+            } else if ("failed".equals(j.state)) {
+                grading = false;
+                gradeErr = j.error == null || j.error.isEmpty() ? "批改失败" : j.error;
+                gradeStage = j.stage;
+                stageBase = j.stage;
+                stageStart = j.stageStart;
+                render();
+                return;
+            }
+        } else {
+            gradeStage = j.stage;
+            stageBase = j.stage;
+            stageStart = j.stageStart;
+        }
+        if (stageTv != null) stageTv.setText(stageLabel());
+    }
+
+    void stopTicker() {
+        if (tickRun != null) {
+            ticker.removeCallbacks(tickRun);
+            tickRun = null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopTicker();
+        super.onDestroy();
     }
 
     void showPendingImg(final File f) {
@@ -559,6 +905,20 @@ public class MainActivity extends Activity implements Overlay.Listener {
             pendingImg = f;
             if (grading) render();
         });
+    }
+
+    static String secs(long ms) {
+        return String.format(Locale.CHINA, "%.1fs", ms / 1000.0);
+    }
+
+    static String timingText(long total, long recog, long solve, long judge, long tok) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("总 ").append(secs(total));
+        if (recog > 0) sb.append(" · 识别 ").append(secs(recog));
+        if (solve > 0) sb.append(" · 求解 ").append(secs(solve));
+        if (judge > 0) sb.append(" · 判分 ").append(secs(judge));
+        if (tok > 0) sb.append(" · ").append(tok).append(" tokens");
+        return sb.toString();
     }
 
     Bitmap decode(File f, int max) {
@@ -602,14 +962,15 @@ public class MainActivity extends Activity implements Overlay.Listener {
         LinearLayout p = card();
         if (grading) {
             p.addView(tv("正在批改…", 15, C_BRAND, true));
-            stageTv = tv(gradeStage, 13, C_TXT, false);
+            stageTv = tv(stageLabel(), 13, C_TXT, false);
             stageTv.setPadding(0, dp(8), 0, 0);
             p.addView(stageTv);
-            TextView hint = tv("识别题目和独立求解要花几十秒到两分钟，请停在这一页不要退出。",
+            TextView hint = tv("每步都在计时；重试同一张会复用已识别结果，不再重复上传识别。",
                     12, C_SUB, false);
             hint.setPadding(0, dp(10), 0, 0);
             p.addView(hint);
             body.addView(p);
+            startTicker();
             return;
         }
 
@@ -622,9 +983,7 @@ public class MainActivity extends Activity implements Overlay.Listener {
         LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(-1, -2);
         ap.topMargin = dp(12);
         again.setLayoutParams(ap);
-        again.setOnClickListener(v -> {
-            if (pendingUri != null) startGrade(pendingUri);
-        });
+        again.setOnClickListener(v -> retryJob());
         p.addView(again);
 
         TextView give = button("放弃这张", 0, C_TXT, false);
@@ -636,157 +995,74 @@ public class MainActivity extends Activity implements Overlay.Listener {
             gradeErr = null;
             pendingImg = null;
             pendingUri = null;
+            // 清掉任务状态，别让下次进来又看到这一条
+            new GradeJob(db).clear(db);
             render();
         });
         p.addView(give);
         body.addView(p);
     }
 
-    void grade(Uri uri) {
-        String err = null;
-        JSONObject rec = null;
-        Model.resetUsage();
-        try {
-            File img = saveImage(uri);
-            currentImg = img;
-            showPendingImg(img);
-            setStage("照片已读取，正在上传识别题目…");
-
-            JSONArray recog = Model.recognize(db, img);
-            if (recog == null || recog.length() == 0)
-                throw new Exception("没有识别出题目：模型对这张图没有返回任何题目");
-
-            setStage("已识别 " + recog.length() + " 道题，正在独立求解标准答案…");
-
-            // 独立求解（不看学生答案）
-            JSONArray solved = Model.solve(db, recog);
-            Map<Integer, String> refs = new HashMap<>();
-            for (int i = 0; i < solved.length(); i++) {
-                JSONObject a = solved.optJSONObject(i);
-                if (a != null) refs.put(a.optInt("no"), a.optString("answer"));
-            }
-
-            JSONArray qs = new JSONArray();
-            int right = 0, wrong = 0, unsure = 0;
-
-            // 第一步：本地归一化比对，能不用模型的就不用
-            java.util.List<JSONObject> pending = new java.util.ArrayList<>();
-            JSONArray judgeReq = new JSONArray();
-            for (int i = 0; i < recog.length(); i++) {
-                JSONObject s = recog.optJSONObject(i);
-                if (s == null) continue;
-                String ref = refs.containsKey(s.optInt("no")) ? refs.get(s.optInt("no")) : "";
-                String sa = s.optString("student_answer", "");
-
-                JSONObject q = new JSONObject();
-                q.put("no", s.optInt("no"));
-                q.put("stem", s.optString("stem"));
-                q.put("student_answer", sa);
-                q.put("type", s.optString("type"));
-                q.put("ref_answer", ref);
-                q.put("box", s.optJSONObject("box"));
-                q.put("showSteps", 0);
-
-                if (ref == null || ref.trim().isEmpty()) {
-                    q.put("verdict", "unsure");
-                    q.put("confidence", 0.3);
-                    q.put("error_type", "");
-                    q.put("reason", "未能独立求解，无法判定");
-                    unsure++;
-                    qs.put(q);
-                    continue;
-                }
-                if (norm(sa).equals(norm(ref))) {
-                    q.put("verdict", "right");
-                    q.put("confidence", 0.99);
-                    q.put("error_type", "");
-                    q.put("reason", "与标准答案一致");
-                    right++;
-                    qs.put(q);
-                    continue;
-                }
-                JSONObject req = new JSONObject();
-                req.put("no", s.optInt("no"));
-                req.put("stem", s.optString("stem"));
-                req.put("ref", ref);
-                req.put("student", sa);
-                judgeReq.put(req);
-                pending.add(q);
-                qs.put(q);
-            }
-
-            // 第二步：答案不一致的题，一次请求全部裁决（不是一题一次）
-            if (!pending.isEmpty()) {
-                setStage("有 " + pending.size() + " 题答案不一致，一次性交模型裁决…");
-                JSONObject judged = Model.judgeBatch(db, judgeReq);
-                for (JSONObject q : pending) {
-                    JSONObject jr = judged.optJSONObject(String.valueOf(q.optInt("no")));
-                    String verdict = jr == null ? "unsure" : jr.optString("verdict", "unsure");
-                    if (!"right".equals(verdict) && !"wrong".equals(verdict)) verdict = "unsure";
-                    double conf = jr == null ? 0 : jr.optDouble("confidence", 0.7);
-                    if (conf < 0.7) verdict = "unsure";
-                    q.put("verdict", verdict);
-                    q.put("confidence", conf);
-                    q.put("error_type", jr == null ? "" : jr.optString("error_type", ""));
-                    q.put("reason", jr == null ? "模型没有返回这道题的判定" : jr.optString("reason", ""));
-                    if ("right".equals(verdict)) right++;
-                    else if ("wrong".equals(verdict)) wrong++;
-                    else unsure++;
-                }
-            }
-
-            rec = new JSONObject();
-            rec.put("id", "r" + System.currentTimeMillis());
-            rec.put("ts", System.currentTimeMillis());
-            JSONArray imgs = new JSONArray();
-            imgs.put(img.getAbsolutePath());
-            rec.put("imgs", imgs);
-            rec.put("pages", 1);
-            rec.put("total", qs.length());
-            rec.put("right", right);
-            rec.put("wrong", wrong);
-            rec.put("unsure", unsure);
-            rec.put("score", qs.length() == 0 ? 0 : Math.round(right * 100f / qs.length()));
-            rec.put("questions", qs);
-            rec.put("model_vision", db.modelVision());
-            rec.put("model_text", db.modelText());
-            rec.put("tokens_in", Model.usageIn());
-            rec.put("tokens_out", Model.usageOut());
-        } catch (Exception e) {
-            err = e.getMessage();
+    /** 重试上次那张：复用已识别结果，不重复上传识别。 */
+    void retryJob() {
+        GradeJob j = GradeJob.load(db);
+        File f = j == null ? pendingImg : j.imgFile();
+        if (f == null || !f.exists()) {
+            toast("原图不在了，请重新拍一张");
+            return;
         }
+        String uri = j != null ? j.uri : (pendingUri == null ? "" : pendingUri.toString());
+        // 复用识别结果：把上次的 recogJson 塞回任务
+        GradeJob nj = new GradeJob(db);
+        nj.id = "j" + System.currentTimeMillis();
+        nj.imgPath = f.getAbsolutePath();
+        nj.uri = uri;
+        nj.state = "running";
+        nj.stage = "正在读取图片…";
+        nj.stageStart = System.currentTimeMillis();
+        nj.startedAt = System.currentTimeMillis();
+        if (j != null && j.recogJson != null && !j.recogJson.isEmpty()) {
+            nj.recogJson = j.recogJson;
+            nj.recogKey = j.recogKey;
+        }
+        nj.save(db);
 
-        final JSONObject r = rec;
-        final String em = err;
-        runOnUiThread(() -> {
-            grading = false;
-            stageTv = null;
-            if (r == null) {
-                gradeErr = (em == null ? "未知错误" : em);
-                tab = 0;
-                render();
-                try { Diag.dump(this, db); } catch (Exception ignored) { }   // 失败即写诊断，含网络日志
-                return;
-            }
-            gradeErr = null;
-            pendingImg = null;
-            pendingUri = null;
-            if (!db.saveRecord(r)) {
-                dialog("保存失败", "识别成功但记录没有写进本机，请检查存储空间。");
-                return;
-            }
-            paper = r;
-            tab = 0;
-            render();
-        });
+        currentImg = f;
+        pendingImg = f;
+        pendingUri = Uri.parse(uri);
+        grading = true;
+        gradeErr = null;
+        gradeStage = "正在读取图片…";
+        stageBase = gradeStage;
+        stageStart = System.currentTimeMillis();
+        stopTicker();
+        GradeService.start(this, f.getAbsolutePath(), uri, nj.id);
+        render();
+    }
+
+
+    static String msg(Throwable e) {
+        if (e == null) return "未知错误";
+        String m = e.getMessage();
+        return (m == null || m.trim().isEmpty()) ? e.getClass().getSimpleName() : m;
+    }
+
+    /** 诊断文件实际位置：绝对路径原样显示，其余视为「下载」目录里的文件名。 */
+    static String diagPath(String name) {
+        if (name == null || name.trim().isEmpty()) return "下载目录里的 grader-diag*.txt";
+        if (name.startsWith("/")) return name;
+        return "下载/" + name;
     }
 
     File saveImage(Uri uri) throws Exception {
         BitmapFactory.Options o = new BitmapFactory.Options();
         o.inJustDecodeBounds = true;
         InputStream in = getContentResolver().openInputStream(uri);
+        if (in == null) throw new Exception("打不开这张图片（没有读取权限或文件已不存在）");
         BitmapFactory.decodeStream(in, null, o);
-        if (in != null) in.close();
+        in.close();
+        if (o.outWidth <= 0 || o.outHeight <= 0)
+            throw new Exception("图片读取失败：无法解码（格式不支持或文件为空）");
 
         int sample = 1;
         while (o.outWidth / (sample * 2) > 1288 || o.outHeight / (sample * 2) > 1288) sample *= 2;
@@ -796,17 +1072,49 @@ public class MainActivity extends Activity implements Overlay.Listener {
         in = getContentResolver().openInputStream(uri);
         Bitmap bm = BitmapFactory.decodeStream(in, null, o2);
         if (in != null) in.close();
-        if (bm == null) throw new Exception("图片读取失败");
+        if (bm == null) throw new Exception("图片读取失败：解码返回空");
+
+        // 竖拍照片的像素常常是横的、方向写在 EXIF 里；不转正的话模型看到的图是躺着的
+        int deg = exifDegrees(uri);
+        if (deg != 0) {
+            Matrix m = new Matrix();
+            m.postRotate(deg);
+            Bitmap rotated = Bitmap.createBitmap(bm, 0, 0, bm.getWidth(), bm.getHeight(), m, true);
+            if (rotated != bm) bm.recycle();
+            bm = rotated;
+        }
 
         File f = new File(db.pagesDir, "p_" + System.currentTimeMillis() + ".jpg");
         FileOutputStream fos = new FileOutputStream(f);
-        bm.compress(Bitmap.CompressFormat.JPEG, 75, fos);
-        fos.close();
+        try {
+            if (!bm.compress(Bitmap.CompressFormat.JPEG, 75, fos))
+                throw new Exception("图片保存失败：JPEG 压缩返回失败");
+        } finally {
+            try { fos.close(); } catch (Exception ignored) { }
+        }
         return f;
     }
 
+    /** 读 EXIF 方向，返回需要顺时针旋转的角度（0/90/180/270）。 */
+    int exifDegrees(Uri uri) {
+        try {
+            InputStream in = getContentResolver().openInputStream(uri);
+            if (in == null) return 0;
+            ExifInterface ex = new ExifInterface(in);
+            int o = ex.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+            in.close();
+            if (o == ExifInterface.ORIENTATION_ROTATE_90) return 90;
+            if (o == ExifInterface.ORIENTATION_ROTATE_180) return 180;
+            if (o == ExifInterface.ORIENTATION_ROTATE_270) return 270;
+        } catch (Throwable ignored) { }
+        return 0;
+    }
+
     void saveCurrent() {
-        if (paper != null) db.saveRecord(paper);
+        if (paper == null) return;
+        db.saveRecord(paper);
+        // 解析步骤变化时同步更新题目级记录（逐步校验结果要留给评测）
+        db.saveQuestionRecords(paper.optString("id"), paper.optJSONArray("questions"));
     }
 
     String norm(String s) {
@@ -815,7 +1123,8 @@ public class MainActivity extends Activity implements Overlay.Listener {
                 .replace("×", "*").replace("÷", "/")
                 .replace("（", "(").replace("）", ")")
                 .replace("，", ",").replace("。", "");
-        t = t.replace("元", "").replace("°", "").replace("度", "").replace("米", "").replace("厘米", "");
+        t = t.replace("厘米", "").replace("毫米", "").replace("分米", "").replace("千米", "")
+                .replace("元", "").replace("°", "").replace("度", "").replace("米", "");
         return t.toLowerCase();
     }
 
@@ -845,7 +1154,7 @@ public class MainActivity extends Activity implements Overlay.Listener {
             iv.setBackgroundColor(0xFFEDEFF2);
             JSONArray imgs = r.optJSONArray("imgs");
             if (imgs != null && imgs.length() > 0) {
-                Bitmap b = BitmapFactory.decodeFile(imgs.optString(0));
+                Bitmap b = decode(new File(imgs.optString(0)), 200);   // 采样解码，别把整张大图读进内存
                 if (b != null) iv.setImageBitmap(b);
             }
             row.addView(iv);
@@ -859,10 +1168,11 @@ public class MainActivity extends Activity implements Overlay.Listener {
             long ti = r.optLong("tokens_in"), to = r.optLong("tokens_out");
             col.addView(tv(r.optInt("total") + " 题 · " + r.optInt("right") + " 对 · "
                     + r.optInt("wrong") + " 错 · " + r.optInt("unsure") + " 待确认"
+                    + (r.optLong("ms_total") > 0 ? " · " + secs(r.optLong("ms_total")) : "")
                     + (ti + to > 0 ? " · " + fmtTok(ti + to) + " tokens" : ""), 11, C_SUB, false));
             row.addView(col);
 
-            row.addView(tv(r.optInt("score") + " 分", 16, C_BRAND, true));
+            row.addView(tv(r.optInt("score") + "%", 16, C_BRAND, true));
             c.addView(row);
             c.setOnClickListener(v -> openRecord(r));
             body.addView(c);
@@ -881,24 +1191,19 @@ public class MainActivity extends Activity implements Overlay.Listener {
     /* ---------------- 设置 ---------------- */
 
     static final String[] PROVIDERS = {
-            "MiniMax", "阿里云百炼（通义）", "智谱 GLM", "DeepSeek",
-            "火山方舟（豆包）", "月之暗面 Kimi", "阶跃星辰 Step", "自定义"
+            "MiniMax", "DeepSeek", "阿里云百炼（Qwen）"
     };
     static final String[] BASE_URLS = {
             "https://api.minimax.cn/v1",
-            "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            "https://open.bigmodel.cn/api/paas/v4",
             "https://api.deepseek.com/v1",
-            "https://ark.cn-beijing.volces.com/api/v3",
-            "https://api.moonshot.cn/v1",
-            "https://api.stepfun.com/v1",
-            ""
+            "https://dashscope.aliyuncs.com/compatible-mode/v1"
     };
 
     void renderSettings() {
         LinearLayout c = card();
         c.addView(tv("模型接口", 15, C_TXT, true));
-        c.addView(tv("选服务商、填 Key，点「获取模型列表」，再从下拉里挑模型。", 12, C_SUB, false));
+        c.addView(tv("只支持 MiniMax、DeepSeek、阿里云百炼（Qwen）三家。选服务商、填 Key，点「获取模型列表」，再从下拉里挑模型。", 12, C_SUB, false));
+        c.addView(tv("注意：DeepSeek 没有识图模型，识图请用 MiniMax 或 Qwen。", 11, C_WARN, false));
         c.addView(tv("MiniMax 国内地址是 api.minimax.cn；它没有单独的识图模型，识图和判分都选 MiniMax-M4。", 11, C_SUB, false));
         String savedBase = db.apiBase().isEmpty() ? "（未保存）" : db.apiBase();
         String savedKey = db.apiKey().isEmpty() ? "未填" : "已填 " + db.apiKey().length() + " 位";
@@ -912,6 +1217,7 @@ public class MainActivity extends Activity implements Overlay.Listener {
         adProv.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         spProv.setAdapter(adProv);
         spProv.setLayoutParams(mt(6));
+        spProv.setSelection(indexOfBase(db.apiBase()));   // 回显已保存的服务商，而不是永远 MiniMax
         c.addView(spProv);
 
         // 接口地址
@@ -952,8 +1258,8 @@ public class MainActivity extends Activity implements Overlay.Listener {
         });
         c.addView(probeBtn);
 
-        // 识图模型 / 文本模型 两个下拉
-        c.addView(label("识图模型（看图识别题目）"));
+        // 识图模型 / 文本模型 两个下拉；接口返回的模型列表可能不全，留一个手动输入入口
+        c.addView(modelLabel("识图模型（看图识别题目）", true));
         spVision = new Spinner(this);
         adVision = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, new java.util.ArrayList<String>());
         adVision.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
@@ -961,7 +1267,7 @@ public class MainActivity extends Activity implements Overlay.Listener {
         spVision.setLayoutParams(mt(6));
         c.addView(spVision);
 
-        c.addView(label("文本模型（判分与解题）"));
+        c.addView(modelLabel("文本模型（判分与解题）", false));
         spText = new Spinner(this);
         adText = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, new java.util.ArrayList<String>());
         adText.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
@@ -976,8 +1282,15 @@ public class MainActivity extends Activity implements Overlay.Listener {
         }
         fillModelSpinners();
 
+        // Spinner 首次布局会回调 onItemSelected(0)；只认真实点击，否则会把已保存的接口地址冲掉
+        final boolean[] userPicked = {false};
+        spProv.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) userPicked[0] = true;
+            return false;
+        });
         spProv.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             public void onItemSelected(AdapterView<?> a, View v, int pos, long id) {
+                if (!userPicked[0]) return;
                 if (pos < BASE_URLS.length && !BASE_URLS[pos].isEmpty()) {
                     base.setText(BASE_URLS[pos]);
                 }
@@ -1049,9 +1362,54 @@ public class MainActivity extends Activity implements Overlay.Listener {
         c.addView(save);
         body.addView(c);
 
+        // 配置备份：同签名覆盖升级不丢配置；卸载重装前导出、装好后导入，不用重填 Key
+        LinearLayout cb = card();
+        cb.addView(tv("配置备份（含 API Key）", 13, C_TXT, true));
+        TextView cbh = tv("配置只保存在本机。同签名覆盖安装不会丢；卸载重装前先导出到文件，装好后导入即可，不用重填 Key。卸载时若系统问「保留应用数据」请选保留。", 11, C_SUB, false);
+        cbh.setPadding(0, dp(4), 0, 0);
+        cb.addView(cbh);
+        TextView exBtn = button("导出配置到文件", 0, C_BRAND, false);
+        exBtn.setBackground(bg(C_CARD, C_BRAND, 10));
+        LinearLayout.LayoutParams exp = new LinearLayout.LayoutParams(-1, -2);
+        exp.topMargin = dp(10);
+        exBtn.setLayoutParams(exp);
+        exBtn.setOnClickListener(v -> {
+            if (db.apiKey().isEmpty() && db.apiBase().isEmpty()) {
+                dialog("还没有配置", "先填写并保存接口地址与 Key，再导出。");
+                return;
+            }
+            try {
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("application/json");
+                i.putExtra(Intent.EXTRA_TITLE, "grader-config.json");
+                startActivityForResult(i, REQ_EXPORT);
+            } catch (Exception e) {
+                dialog("导出失败", msg(e));
+            }
+        });
+        cb.addView(exBtn);
+        TextView imBtn = button("从文件导入配置", 0, C_BRAND, false);
+        imBtn.setBackground(bg(C_CARD, C_BRAND, 10));
+        LinearLayout.LayoutParams imp = new LinearLayout.LayoutParams(-1, -2);
+        imp.topMargin = dp(8);
+        imBtn.setLayoutParams(imp);
+        imBtn.setOnClickListener(v -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");
+                startActivityForResult(i, REQ_IMPORT);
+            } catch (Exception e) {
+                dialog("导入失败", msg(e));
+            }
+        });
+        cb.addView(imBtn);
+        body.addView(cb);
+
         LinearLayout cv = card();
         cv.addView(tv("版本", 13, C_SUB, true));
-        cv.addView(tv("拍照阅卷 v0.7.0 · 结果页只在原图上标注", 13, C_TXT, false));
+        cv.addView(tv("拍照阅卷 v0.8.0 · 结果页只在原图上标注", 13, C_TXT, false));
         body.addView(cv);
 
         LinearLayout cd = card();
@@ -1070,6 +1428,21 @@ public class MainActivity extends Activity implements Overlay.Listener {
             dialog("写盘自检", r + "\n\n关掉后台再打开本页，看「启动第 N 次」有没有加 1。");
         });
         cd.addView(tbtn);
+
+        TextView exportBtn = button("导出诊断到「下载」", 0, C_BRAND, false);
+        exportBtn.setBackground(bg(C_CARD, C_BRAND, 10));
+        LinearLayout.LayoutParams ep = new LinearLayout.LayoutParams(-1, -2);
+        ep.topMargin = dp(8);
+        exportBtn.setLayoutParams(ep);
+        exportBtn.setOnClickListener(v -> {
+            try {
+                String name = Diag.dump(this, db);
+                toast(name == null ? "导出失败：没有可写的目录" : "已写入 " + diagPath(name));
+            } catch (Throwable e) {
+                toast("导出失败：" + msg(e));
+            }
+        });
+        cd.addView(exportBtn);
         body.addView(cd);
 
         LinearLayout c2 = card();
@@ -1079,6 +1452,7 @@ public class MainActivity extends Activity implements Overlay.Listener {
                 "对错画在原照片上：对的绿勾、错的红圈，错题旁有「解析」。",
                 "解析页是纯文字：上面题干，下面一步步行解题。",
                 "每份卷子自动留一条记录，原图和结果都在本机。",
+                "批改耗时和 token 用量写在结果页底部；快速/标准模式在批改页切换。",
                 "Key 只存在这台手机上。"
         };
         for (String n : notes) {
@@ -1093,6 +1467,42 @@ public class MainActivity extends Activity implements Overlay.Listener {
         TextView t = tv(s, 12, C_SUB, true);
         t.setPadding(0, dp(12), 0, 0);
         return t;
+    }
+
+    /** 模型下拉的标题行：左边标题，右边「手动输入」入口。 */
+    LinearLayout modelLabel(String s, final boolean vision) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = label(s);
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+        row.addView(title);
+        TextView add = tv("手动输入", 12, C_BRAND, true);
+        add.setPadding(dp(8), dp(12), 0, 0);
+        add.setOnClickListener(v -> addCustomModel(vision));
+        row.addView(add);
+        return row;
+    }
+
+    /** 模型列表里没有的名字（例如 MiniMax 接口下的 DeepSeek-Flash）手动补充并选中。 */
+    void addCustomModel(final boolean vision) {
+        final EditText input = field("模型名，例如 DeepSeek-Flash", "", false);
+        new AlertDialog.Builder(this)
+                .setTitle(vision ? "手动输入识图模型" : "手动输入文本模型")
+                .setView(input)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("使用", (d, w) -> {
+                    String m = input.getText().toString().trim();
+                    if (m.isEmpty()) {
+                        toast("模型名不能为空");
+                        return;
+                    }
+                    if (!modelIds.contains(m)) modelIds.add(m);
+                    fillModelSpinners();
+                    int idx = modelIds.indexOf(m);
+                    if (idx >= 0) (vision ? spVision : spText).setSelection(idx);
+                })
+                .show();
     }
 
     LinearLayout.LayoutParams mt(int top) {
@@ -1114,6 +1524,27 @@ public class MainActivity extends Activity implements Overlay.Listener {
         int ti = indexOfLike(db.modelText(), new String[]{"m4", "max", "pro", "chat"});
         if (vi >= 0) spVision.setSelection(vi);
         if (ti >= 0) spText.setSelection(ti);
+    }
+
+    /** 按已保存的接口地址反查服务商下标；对不上时回到第一家，避免选中不存在的项。 */
+    int indexOfBase(String base) {
+        if (base == null || base.isEmpty()) return 0;
+        for (int i = 0; i < BASE_URLS.length; i++) {
+            if (!BASE_URLS[i].isEmpty() && BASE_URLS[i].equalsIgnoreCase(base)) return i;
+        }
+        return 0;
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (explaining) { explainQi = -1; explaining = false; render(); return; }
+        if (paper != null && tab == 0) {
+            paper = null; currentImg = null; shownPaper = null; shownBmp = null;
+            render();
+            return;
+        }
+        if (tab != 0) { tab = 0; render(); return; }
+        super.onBackPressed();
     }
 
     int indexOfLike(String cur, String[] keys) {

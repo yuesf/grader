@@ -7,8 +7,8 @@ cd "$(dirname "$0")"
 ROOT=$(pwd)
 
 # 版本号：改这里即可（AndroidManifest.xml 的 versionCode/versionName 若与参数不符，以本参数为准）
-VERSION_CODE=23
-VERSION_NAME=0.7.0
+VERSION_CODE=24
+VERSION_NAME=0.8.0
 OUT="拍照阅卷-v${VERSION_NAME}.apk"
 
 # 固定签名：必须留在 build/ 之外，否则每次 rm -rf build 都会换证书，导致无法覆盖安装
@@ -38,6 +38,12 @@ javac -encoding UTF-8 --release 11 -nowarn \
   java/com/yuesf/grader/Model.java \
   java/com/yuesf/grader/Overlay.java \
   java/com/yuesf/grader/Diag.java \
+  java/com/yuesf/grader/RecognizeCheck.java \
+  java/com/yuesf/grader/Grade.java \
+  java/com/yuesf/grader/GradeJob.java \
+  java/com/yuesf/grader/ResultCache.java \
+  java/com/yuesf/grader/Grader.java \
+  java/com/yuesf/grader/GradeService.java \
   java/com/yuesf/grader/MainActivity.java \
   build/gen/com/yuesf/grader/R.java
 

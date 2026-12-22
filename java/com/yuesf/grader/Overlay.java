@@ -26,8 +26,10 @@ public class Overlay extends View {
     }
 
     static class Mark {
-        RectF box;      // 归一化框
+        RectF box;      // 归一化框（整题）
+        RectF answer;   // 归一化框（学生手写答案那一小块），没有则 null
         String verdict; // right / wrong / unsure
+        boolean unanswered; // 学生没作答（与「看不清待确认」区分）
         int index;      // 在 questions 中的下标
     }
 
@@ -43,6 +45,7 @@ public class Overlay extends View {
     private final Paint pOk = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pBad = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pUnk = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pUnanswered = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pBtnBg = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -68,6 +71,11 @@ public class Overlay extends View {
         pUnk.setColor(0xFF9CA3AF);
         pUnk.setStyle(Paint.Style.STROKE);
         pUnk.setStrokeWidth(3f * d);
+
+        // 未作答：橙色虚线，和「看不清待确认」的灰色区分开
+        pUnanswered.setColor(0xFFFF8A1F);
+        pUnanswered.setStyle(Paint.Style.STROKE);
+        pUnanswered.setStrokeWidth(3f * d);
 
         pText.setColor(Color.WHITE);
         pText.setTextSize(11.5f * d);
@@ -100,9 +108,11 @@ public class Overlay extends View {
 
             @Override
             public boolean onSingleTapUp(MotionEvent e) {
+                float d = getResources().getDisplayMetrics().density;
                 for (int i = 0; i < buttons.size(); i++) {
                     RectF r = buttons.get(i);
-                    RectF hit = new RectF(r.left - 6, r.top - 6, r.right + 6, r.bottom + 6);
+                    // 按钮本体 40x22dp，热区放大到约 52x44dp
+                    RectF hit = new RectF(r.left - 6 * d, r.top - 11 * d, r.right + 6 * d, r.bottom + 11 * d);
                     if (hit.contains(e.getX(), e.getY())) {
                         if (listener != null) listener.onExplain(buttonIndex.get(i));
                         return true;
@@ -133,12 +143,26 @@ public class Overlay extends View {
                 if (q == null) continue;
                 JSONObject b = q.optJSONObject("box");
                 if (b == null) continue;
+                // 定位失败的题不画标记：位置不可信，画上去会误导
+                if (q.optBoolean("locate_failed", false)) continue;
                 Mark m = new Mark();
                 m.box = new RectF((float) b.optDouble("x"), (float) b.optDouble("y"),
                         (float) (b.optDouble("x") + b.optDouble("w")),
                         (float) (b.optDouble("y") + b.optDouble("h")));
                 if (m.box.width() <= 0 || m.box.width() > 1 || m.box.left < -0.01 || m.box.top < -0.01) continue;
+                // 答案框：勾叉优先画在这里（学生填写答案的位置），没有就退回整题框
+                JSONObject ab = q.optJSONObject("answer_box");
+                if (ab != null) {
+                    RectF a = new RectF((float) ab.optDouble("x"), (float) ab.optDouble("y"),
+                            (float) (ab.optDouble("x") + ab.optDouble("w")),
+                            (float) (ab.optDouble("y") + ab.optDouble("h")));
+                    if (a.width() > 0 && a.width() <= 1 && a.left >= -0.01 && a.top >= -0.01
+                            && a.left >= m.box.left - 0.01 && a.right <= m.box.right + 0.01) {
+                        m.answer = a;
+                    }
+                }
                 m.verdict = q.optString("verdict", "unsure");
+                m.unanswered = q.optBoolean("unanswered", false);
                 m.index = i;
                 marks.add(m);
             }
@@ -184,10 +208,10 @@ public class Overlay extends View {
         float ox = originX(), oy = originY();
         canvas.drawBitmap(bmp, null, new RectF(ox, oy, ox + bmp.getWidth() * s, oy + bmp.getHeight() * s), pBmp);
 
-        if (!showMarks) return;
-
         buttons.clear();
         buttonIndex.clear();
+        if (!showMarks) return;   // 隐藏标记时热区也一起失效
+
         float d = getResources().getDisplayMetrics().density;
         float bw = bmp.getWidth() * s, bh = bmp.getHeight() * s;
 
@@ -197,12 +221,23 @@ public class Overlay extends View {
             float w = m.box.width() * bw;
             float h = m.box.height() * bh;
             RectF boxRect = new RectF(l, t, l + w, t + h);
+            // 勾叉画在答案位置：有 answer_box 用它，否则退回整题框
+            RectF markRect = boxRect;
+            if (m.answer != null) {
+                markRect = new RectF(ox + m.answer.left * bw, oy + m.answer.top * bh,
+                        ox + m.answer.right * bw, oy + m.answer.bottom * bh);
+                // 答案框可能很小（一个数字），给个最小可视化尺寸，中心不变
+                float mw = Math.max(markRect.width(), 14 * d);
+                float mh = Math.max(markRect.height(), 14 * d);
+                markRect.set(markRect.centerX() - mw / 2, markRect.centerY() - mh / 2,
+                        markRect.centerX() + mw / 2, markRect.centerY() + mh / 2);
+            }
 
             if ("right".equals(m.verdict)) {
-                // 绿勾：画在题目左侧，大小随题高
-                float size = Math.max(26 * d, Math.min(64 * d, h * 0.62f));
-                float cx = Math.max(ox + size * 0.5f, l - size * 0.55f);
-                float cy = t + Math.min(h * 0.45f, size * 0.55f);
+                // 绿勾：画在答案框上（学生填写答案处），大小随标记框
+                float size = Math.max(20 * d, Math.min(48 * d, markRect.height() * 0.9f));
+                float cx = markRect.centerX();
+                float cy = markRect.centerY();
                 float q = size * 0.30f;
                 Path p = new Path();
                 p.moveTo(cx - q, cy);
@@ -210,9 +245,9 @@ public class Overlay extends View {
                 p.lineTo(cx + q * 1.15f, cy - q * 0.95f);
                 canvas.drawPath(p, pOk);
             } else if ("wrong".equals(m.verdict)) {
-                // 红圈：把整道题圈住，像老师改卷
-                RectF r = new RectF(boxRect);
-                r.inset(-3 * d, -2 * d);
+                // 红圈：圈住答案（学生填写的位置），像老师改卷
+                RectF r = new RectF(markRect);
+                r.inset(-4 * d, -3 * d);
                 canvas.drawOval(r, pBad);
 
                 float btnW = 40 * d, btnH = 22 * d;
@@ -226,6 +261,16 @@ public class Overlay extends View {
                 canvas.drawText("解析", btn.centerX(), by + btnH * 0.7f, pText);
                 buttons.add(btn);
                 buttonIndex.add(m.index);
+            } else if (m.unanswered) {
+                // 没做的题：橙色虚线圈 + 「未做」小标，一眼看出哪里空着
+                Paint dash = new Paint(pUnanswered);
+                dash.setStyle(Paint.Style.STROKE);
+                dash.setPathEffect(new android.graphics.DashPathEffect(new float[]{6 * d, 5 * d}, 0));
+                canvas.drawRoundRect(new RectF(boxRect), 8 * d, 8 * d, dash);
+                Paint tag = new Paint(pText);
+                tag.setColor(0xFFFF8A1F);
+                tag.setTextSize(9 * d);
+                canvas.drawText("未做", boxRect.centerX(), Math.max(boxRect.top - 3 * d, oy + 10 * d), tag);
             } else {
                 // 待确认：灰虚线圈
                 Paint dash = new Paint(pUnk);
