@@ -342,34 +342,107 @@ public class CoreTest {
             eq("含□答对的 ref 是 13（不是 741）", r1 == null ? null : r1.ref, "13");
             check("含□答对 → right", r1 != null && "right".equals(r1.verdict));
 
-            // 极速模式条目解析：坐标 0~1000 换算成 0~1
-            JSONArray it = new JSONArray("[7,\"5.1\",\"right\",\"5.1\",80,120,600,250]");
-            JSONObject fq = Model.fastItem(it, 0, 0, 1, 1);
-            check("极速条目解析成功", fq != null && "right".equals(fq.optString("verdict")));
-            JSONObject fb = fq == null ? null : fq.optJSONObject("box");
-            check("极速坐标换算正确", fb != null && Math.abs(fb.optDouble("x") - 0.08) < 1e-9
-                    && Math.abs(fb.optDouble("y") - 0.12) < 1e-9
-                    && Math.abs(fb.optDouble("w") - 0.6) < 1e-9
-                    && Math.abs(fb.optDouble("h") - 0.25) < 1e-9);
-            check("非数组条目直接丢弃", Model.fastItem(null, 0, 0, 1, 1) == null);
+        }
 
-            // 合并分条结果：按阅读顺序重排并重新编号
-            java.util.List<JSONObject> merged = new java.util.ArrayList<>();
-            JSONObject m1 = Model.fastItem(new JSONArray("[1,\"1\",\"right\",\"1\",500,800,100,100]"), 0, 0, 1, 1);
-            JSONObject m2 = Model.fastItem(new JSONArray("[1,\"2\",\"wrong\",\"3\",100,100,100,100]"), 0, 0, 1, 1);
-            JSONObject m3 = Model.fastItem(new JSONArray("[2,\"4\",\"right\",\"4\",600,110,100,100]"), 0, 0, 1, 1);
-            merged.add(m1); merged.add(m2); merged.add(m3);
-            JSONArray sorted = Model.mergeFastQuestions(merged);
-            check("合并后按从上到下排序并重编号",
-                    sorted.length() == 3
-                            && "2".equals(sorted.optJSONObject(0).optString("student_answer"))
-                            && "4".equals(sorted.optJSONObject(1).optString("student_answer"))
-                            && "1".equals(sorted.optJSONObject(2).optString("student_answer"))
-                            && sorted.optJSONObject(2).optInt("no") == 3);
+        System.out.println();
+        System.out.println("=== 分带切分与去重合并 ===");
+        {
+            // 有空白段时，刀口要落在空白行里（不能把一道题劈成两半）
+            int[] ink = new int[120];
+            for (int i = 0; i < 30; i++) ink[i] = 5;
+            for (int i = 45; i < 80; i++) ink[i] = 5;
+            int[] cuts = Bands.cutRows(ink, 3);
+            check("空白处下刀：切出 1 个刀口", cuts.length == 1);
+            check("刀口落在空白段内", cuts.length == 1 && cuts[0] > 30 && cuts[0] < 45);
+        }
+        {
+            // 没有空白可切 → 等分
+            int[] ink = new int[120];
+            for (int i = 0; i < 120; i++) ink[i] = 5;
+            int[] cuts = Bands.cutRows(ink, 3);
+            check("无空白时退回等分", cuts.length == 2 && cuts[0] == 40 && cuts[1] == 80);
+        }
+        {
+            check("只切一条时没有刀口", Bands.cutRows(new int[]{1, 1, 1}, 1).length == 0);
+        }
+        {
+            // 框重叠 → 同一道题，只能留一条
+            java.util.List<JSONObject> items = new java.util.ArrayList<>();
+            items.add(item("5.1", 0.10, 0.10, 0.10, 0.05));
+            items.add(item("5.1", 0.105, 0.102, 0.10, 0.05));
+            JSONArray m = Bands.merge(items);
+            check("框重叠的判为同一道题", m.length() == 1);
+        }
+        {
+            // 答案相同但位置差得远 → 两道题
+            java.util.List<JSONObject> items = new java.util.ArrayList<>();
+            items.add(item("5.1", 0.10, 0.10, 0.10, 0.05));
+            items.add(item("5.1", 0.60, 0.60, 0.10, 0.05));
+            JSONArray m = Bands.merge(items);
+            check("同答案远距离算两道题", m.length() == 2);
+        }
+        {
+            // 答案相同、位置贴近但框没重叠 → 仍算同一道题
+            java.util.List<JSONObject> items = new java.util.ArrayList<>();
+            items.add(item("7", 0.10, 0.10, 0.10, 0.05));
+            items.add(item("7", 0.12, 0.115, 0.09, 0.05));
+            JSONArray m = Bands.merge(items);
+            check("同答案贴近判为同一道题", m.length() == 1);
+        }
+        {
+            // 阅读顺序：从上到下、同行从左到右，并重新编号
+            java.util.List<JSONObject> items = new java.util.ArrayList<>();
+            items.add(item("c", 0.60, 0.30, 0.10, 0.05));
+            items.add(item("a", 0.10, 0.10, 0.10, 0.05));
+            items.add(item("b", 0.40, 0.10, 0.10, 0.05));
+            JSONArray m = Bands.merge(items);
+            check("合并后按阅读顺序重排并重编号",
+                    m.length() == 3
+                            && "a".equals(m.optJSONObject(0).optString("student_answer"))
+                            && "b".equals(m.optJSONObject(1).optString("student_answer"))
+                            && "c".equals(m.optJSONObject(2).optString("student_answer"))
+                            && m.optJSONObject(0).optInt("no") == 1
+                            && m.optJSONObject(2).optInt("no") == 3);
+        }
+        {
+            // 相邻条重复出现的同一道题，合并后只留一条（老逻辑在这里会误删大量题）
+            java.util.List<JSONObject> items = new java.util.ArrayList<>();
+            items.add(item("32", 0.12, 0.202, 0.10, 0.026));
+            items.add(item("32", 0.125, 0.205, 0.10, 0.026));
+            items.add(item("59", 0.30, 0.30, 0.10, 0.026));
+            check("相邻条重复题合并成一条", Bands.merge(items).length() == 2);
+        }
+
+        System.out.println();
+        System.out.println("=== 端侧模型通道：MCP 返回解析 ===");
+        {
+            JSONArray a = DeviceModel.extractQuestions(
+                    "好的，这是结果：\n```json\n{\"questions\":[{\"no\":1,\"stem\":\"1+1\",\"student_answer\":\"2\"}]}\n```\n还有别的吗");
+            check("端侧返回带代码块也能抠出题目",
+                    a != null && a.length() == 1 && "2".equals(a.optJSONObject(0).optString("student_answer")));
+
+            JSONArray b = DeviceModel.extractQuestions("{\"questions\":[{\"no\":1},{\"no\":2}]}");
+            check("端侧返回纯 JSON 直接解析", b != null && b.length() == 2);
+
+            JSONArray c = DeviceModel.extractQuestions("[{\"no\":1},{\"no\":2},{\"no\":3}]");
+            check("端侧返回数组也能解析", c != null && c.length() == 3);
+
+            check("端侧返回非 JSON 不硬编数据", DeviceModel.extractQuestions("我看不清这张图") == null);
+            check("端侧返回空内容不硬编数据", DeviceModel.extractQuestions("") == null);
         }
 
         System.out.println();
         System.out.println("通过 " + pass + " 项，失败 " + fail + " 项");
         if (fail > 0) System.exit(1);
+    }
+
+    /** 造一条只带作答和框的题目（去重测试用）。 */
+    static JSONObject item(String ans, double x, double y, double w, double h) throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("student_answer", ans);
+        JSONObject b = new JSONObject();
+        b.put("x", x); b.put("y", y); b.put("w", w); b.put("h", h);
+        o.put("box", b);
+        return o;
     }
 }

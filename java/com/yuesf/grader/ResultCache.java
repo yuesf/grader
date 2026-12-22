@@ -28,7 +28,7 @@ public class ResultCache {
     }
 
     /** 算缓存键；任何一步失败返回 null（那就跳过缓存，正常走模型）。 */
-    public String key(File img, String visionModel, String textModel, String promptVersion) {
+    public String key(File img, String visionModel, String textModel, String promptVersion, String mode) {
         if (img == null || !img.exists()) return null;
         try {
             byte[] data = Model.readAll(img);
@@ -36,8 +36,10 @@ public class ResultCache {
             byte[] digest = md.digest(data);
             StringBuilder sb = new StringBuilder();
             for (byte b : digest) sb.append(String.format("%02x", b & 0xff));
+            // 批改模式也要进键：极速模式的判定是识图模型给的，标准模式是文本模型给的，
+            // 两种结果不能互相复用，否则换了模式还是拿到上一种的结果。
             sb.append('|').append(visionModel).append('|').append(textModel)
-                    .append('|').append(promptVersion);
+                    .append('|').append(promptVersion).append('|').append(mode == null ? "" : mode);
             return sb.toString();
         } catch (Exception e) {
             return null;

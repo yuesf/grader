@@ -22,7 +22,10 @@ import java.util.List;
  */
 public class Store {
 
-    static final String[] CFG_KEYS = {"apiBase", "apiKey", "modelVision", "modelText", "gradeMode", "gradeModeV2"};
+    // gradeMode / gradeModeV2 是旧的「极速/均衡/标准」三档，已废弃：
+    // 现在只有一个批改档次，配置里不再读写这两个键（老配置会被自动忽略）。
+    static final String[] CFG_KEYS = {"apiBase", "apiKey", "modelVision", "modelText",
+            "recognizer", "deviceMcpKey"};
 
     private final SharedPreferences sp;
     private final File recordsDir;
@@ -136,26 +139,26 @@ public class Store {
     public String modelText() { return get("modelText", "MiniMax-M4"); }
 
     /**
-     * 批改模式：
-     * ultra    极速：读图+求解+判分一次视觉调用完成（可并行分条），目标 3~5 秒，最省 token；
-     * fast     均衡：先识别，再把求解与判分合并成一次请求；
-     * standard 标准：识别 → 独立求解 → 本地比对 → 批量裁决，最稳也最慢。
+     * 批改档次：只有一个。
+     * 识别（分带并行）→ 本地确定性验算优先 → 一次云端求解判分 → 批量裁决 → 解答题过程判分。
+     * 保留这个方法是为了记录里的 grade_mode 字段有稳定值，历史记录还能读。
      */
-    public String gradeMode() {
-        String m = get("gradeModeV2", "");
-        if ("ultra".equals(m) || "fast".equals(m) || "standard".equals(m)) return m;
-        // 旧配置只有 fast/standard：原来选「快速」的用户直接升到「极速」，选「标准」的保持标准
-        return "standard".equals(get("gradeMode", "")) ? "standard" : "ultra";
+    public static final String GRADE_MODE = "single";
+
+    public String gradeMode() { return GRADE_MODE; }
+
+    /** 识别引擎：cloud = 云端识图模型；device = 手机端侧模型（本地 MCP）。 */
+    public String recognizer() {
+        String r = get("recognizer", "cloud");
+        return "device".equals(r) ? "device" : "cloud";
     }
 
-    public void setGradeMode(String m) {
-        String v = "ultra".equals(m) ? "ultra" : "fast".equals(m) ? "fast" : "standard";
-        put("gradeMode", v);
-        put("gradeModeV2", v);
-    }
+    public void setRecognizer(String r) { put("recognizer", "device".equals(r) ? "device" : "cloud"); }
 
-    public boolean ultraMode() { return "ultra".equals(gradeMode()); }
-    public boolean fastMode() { return "fast".equals(gradeMode()); }
+    /** 端侧 MCP 服务的 Bearer 密钥（手机 AI 空间 → 连接外部 Agent → 扫码签发）。 */
+    public String deviceMcpKey() { return get("deviceMcpKey", ""); }
+
+    public void setDeviceMcpKey(String k) { put("deviceMcpKey", k == null ? "" : k.trim()); }
 
     public boolean hasApi() {
         return !apiBase().isEmpty() && !apiKey().isEmpty();
@@ -196,7 +199,8 @@ public class Store {
         saveAll();
         return "接口 " + apiBase() + "\nKey " + (apiKey().isEmpty() ? "未导入" : "已导入 " + apiKey().length() + " 位")
                 + "\n识图 " + modelVision() + " · 文本 " + modelText()
-                + "\n批改模式 " + ("fast".equals(gradeMode()) ? "快速" : "标准");
+                + "\n识别引擎 " + ("device".equals(recognizer()) ? "端侧" : "云端")
+                + "\n端侧密钥 " + (deviceMcpKey().isEmpty() ? "未导入" : "已导入 " + deviceMcpKey().length() + " 位");
     }
 
     /** 拉取到的模型候选列表，跟着配置一起落盘，重启后下拉不为空。 */
@@ -234,7 +238,8 @@ public class Store {
                         .format(new java.util.Date(cfgFile.lastModified()));
         } catch (Exception ignored) { }
         return "启动第 " + launchCount() + " 次"
-                + "\n批改模式：" + ("fast".equals(gradeMode()) ? "快速" : "标准")
+                + "\n识别引擎：" + ("device".equals(recognizer()) ? "端侧" : "云端")
+                + "\n端侧密钥：" + (deviceMcpKey().isEmpty() ? "未配置" : "已配置")
                 + "\n配置文件：" + (cfgFile.exists() ? cfgFile.length() + " 字节" : "不存在")
                 + "，写入于 " + t
                 + "\n备份文件：" + (cfgBackup.exists() ? cfgBackup.length() + " 字节" : "不存在")

@@ -387,30 +387,12 @@ public class MainActivity extends Activity implements Overlay.Listener {
         }
         body.addView(c);
 
-        // 批改模式：极速（一次视觉调用，目标 3~5 秒）/ 均衡 / 标准（最稳）
-        final String mode = db.gradeMode();
+        // 批改流程：只有一个档次，没有可切换的档位
         LinearLayout mc = card();
-        mc.addView(tv("批改模式", 15, C_TXT, true));
-        LinearLayout mrow = new LinearLayout(this);
-        mrow.setOrientation(LinearLayout.HORIZONTAL);
-        final String[][] opts = {{"ultra", "极速"}, {"fast", "均衡"}, {"standard", "标准"}};
-        for (int i = 0; i < opts.length; i++) {
-            final String key = opts[i][0];
-            boolean on = key.equals(mode);
-            TextView b = button(opts[i][1], on ? C_BRAND : 0, on ? Color.WHITE : C_TXT, on);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
-            lp.topMargin = dp(8);
-            if (i < opts.length - 1) lp.rightMargin = dp(8);
-            b.setLayoutParams(lp);
-            b.setOnClickListener(v -> { db.setGradeMode(key); render(); });
-            mrow.addView(b);
-        }
-        mc.addView(mrow);
-        String desc;
-        if ("ultra".equals(mode)) desc = "当前：极速 —— 只用识图模型，读图、求解、判分一次完成（分 3 条并行），目标 3~5 秒、最省 token；识图模型建议选 Flash 类。题干在点「解析」时再按图读取。";
-        else if ("fast".equals(mode)) desc = "当前：均衡 —— 先识别全部题目，再把求解和判分合并成一次请求。";
-        else desc = "当前：标准 —— 识别 → 独立求解 → 本地比对 → 批量裁决，最稳也最慢。";
-        TextView mh = tv(desc, 11, C_SUB, false);
+        mc.addView(tv("批改流程", 15, C_TXT, true));
+        TextView mh = tv("识别 → 本地验算 → 求解判分 → 批量裁决 → 解答题过程判分。\n"
+                + "识别引擎：" + ("device".equals(db.recognizer()) ? "手机端侧模型" : "云端识图模型")
+                + "。端侧模型只承担识别，求解与判分仍走云端。", 11, C_SUB, false);
         mh.setPadding(0, dp(8), 0, 0);
         mc.addView(mh);
         body.addView(mc);
@@ -502,8 +484,10 @@ public class MainActivity extends Activity implements Overlay.Listener {
         // 底部耗时/用量：一眼看出慢在哪一段
         long totalMs = paper.optLong("ms_total");
         if (totalMs > 0) {
+            // 只有一个批改档次了，旧的 ultra/fast/standard 记录按老名字显示
             String gm = paper.optString("grade_mode");
-            String modeLabel = "ultra".equals(gm) ? " · 极速" : "fast".equals(gm) ? " · 均衡" : " · 标准";
+            String modeLabel = "ultra".equals(gm) ? " · 极速" : "fast".equals(gm) ? " · 均衡"
+                    : "standard".equals(gm) ? " · 标准" : "";
             String infoText = timingText(totalMs, paper.optLong("ms_recog"), paper.optLong("ms_solve"),
                     paper.optLong("ms_judge"), paper.optLong("tokens_in") + paper.optLong("tokens_out"))
                     + modeLabel;
@@ -1162,7 +1146,7 @@ public class MainActivity extends Activity implements Overlay.Listener {
         if (o.outWidth <= 0 || o.outHeight <= 0)
             throw new Exception("图片读取失败：无法解码（格式不支持或文件为空）");
 
-        int maxSide = db.ultraMode() ? 1152 : 1288;
+        int maxSide = 1288;
         int sample = 1;
         int longSide = Math.max(o.outWidth, o.outHeight);
         // 先按 2 的幂采样解到不小于 maxSide，再精确缩到 maxSide，保证上传图片尺寸稳定
@@ -1199,7 +1183,7 @@ public class MainActivity extends Activity implements Overlay.Listener {
         File f = new File(db.pagesDir, "p_" + System.currentTimeMillis() + ".jpg");
         FileOutputStream fos = new FileOutputStream(f);
         try {
-            if (!bm.compress(Bitmap.CompressFormat.JPEG, db.ultraMode() ? 72 : 75, fos))
+            if (!bm.compress(Bitmap.CompressFormat.JPEG, 75, fos))
                 throw new Exception("图片保存失败：JPEG 压缩返回失败");
         } finally {
             try { fos.close(); } catch (Exception ignored) { }
@@ -1474,6 +1458,60 @@ public class MainActivity extends Activity implements Overlay.Listener {
         c.addView(save);
         body.addView(c);
 
+        // 端侧模型：识别环节可以走手机本地的模型，求解判分仍走云端
+        LinearLayout dc = card();
+        dc.addView(tv("端侧模型", 15, C_TXT, true));
+        dc.addView(tv("端侧模型只承担「识别」这一环，求解与判分仍走云端。"
+                + "通道是手机本地的 MCP 服务（127.0.0.1:8765/mcp），密钥由手机「AI 空间 → 连接外部 Agent → 扫码」签发，"
+                + "且绑定本 App 的包名与签名证书 —— 换签名就失效。", 12, C_SUB, false));
+
+        dc.addView(label("识别引擎"));
+        LinearLayout drow = new LinearLayout(this);
+        drow.setOrientation(LinearLayout.HORIZONTAL);
+        final String[][] reOpts = {{"cloud", "云端识图"}, {"device", "端侧模型"}};
+        for (int i = 0; i < reOpts.length; i++) {
+            final String rkey = reOpts[i][0];
+            boolean on = rkey.equals(db.recognizer());
+            TextView b = button(reOpts[i][1], on ? C_BRAND : 0, on ? Color.WHITE : C_TXT, on);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
+            lp.topMargin = dp(6);
+            if (i < reOpts.length - 1) lp.rightMargin = dp(8);
+            b.setLayoutParams(lp);
+            b.setOnClickListener(v -> { db.setRecognizer(rkey); render(); });
+            drow.addView(b);
+        }
+        dc.addView(drow);
+
+        final EditText dkey = field("端侧 Bearer 密钥（没签发就留空）", db.deviceMcpKey(), true);
+        dc.addView(dkey);
+
+        TextView dsave = button("保存端侧密钥", 0, C_BRAND, false);
+        dsave.setBackground(bg(C_CARD, C_BRAND, 10));
+        LinearLayout.LayoutParams dsp = new LinearLayout.LayoutParams(-1, -2);
+        dsp.topMargin = dp(10);
+        dsave.setLayoutParams(dsp);
+        dsave.setOnClickListener(v -> {
+            db.setDeviceMcpKey(dkey.getText().toString().trim());
+            toast("端侧密钥已保存到本机");
+        });
+        dc.addView(dsave);
+
+        TextView dprobe = button("测试端侧通道", 0, C_BRAND, false);
+        dprobe.setBackground(bg(C_CARD, C_BRAND, 10));
+        LinearLayout.LayoutParams dpp = new LinearLayout.LayoutParams(-1, -2);
+        dpp.topMargin = dp(8);
+        dprobe.setLayoutParams(dpp);
+        dprobe.setOnClickListener(v -> {
+            db.setDeviceMcpKey(dkey.getText().toString().trim());
+            toast("正在探测端侧通道…");
+            new Thread(() -> {
+                final String rep = DeviceModel.statusText(db);
+                runOnUiThread(() -> dialog("端侧通道", rep));
+            }).start();
+        });
+        dc.addView(dprobe);
+        body.addView(dc);
+
         // 配置备份：同签名覆盖升级不丢配置；卸载重装前导出、装好后导入，不用重填 Key
         LinearLayout cb = card();
         cb.addView(tv("配置备份（含 API Key）", 13, C_TXT, true));
@@ -1564,7 +1602,7 @@ public class MainActivity extends Activity implements Overlay.Listener {
                 "对错画在原照片上：对的绿勾、错的红圈，错题旁有「解析」。",
                 "解析页是纯文字：上面题干，下面一步步行解题。",
                 "每份卷子自动留一条记录，原图和结果都在本机。",
-                "批改耗时和 token 用量写在结果页底部；极速/均衡/标准模式在批改页切换。",
+                "批改耗时和 token 用量写在结果页底部；识别引擎（云端 / 端侧）在设置里切换。",
                 "Key 只存在这台手机上。"
         };
         for (String n : notes) {

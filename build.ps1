@@ -70,6 +70,8 @@ Write-Host "[3/6] javac"
 $srcs = @(
     "java\com\yuesf\grader\Store.java",
     "java\com\yuesf\grader\Model.java",
+    "java\com\yuesf\grader\Bands.java",
+    "java\com\yuesf\grader\DeviceModel.java",
     "java\com\yuesf\grader\Overlay.java",
     "java\com\yuesf\grader\Diag.java",
     "java\com\yuesf\grader\RecognizeCheck.java",

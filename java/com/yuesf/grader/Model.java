@@ -29,11 +29,19 @@ import java.util.concurrent.Future;
 /** 全部模型调用：识别、独立求解、判分、解析生成、步骤复算。 */
 public class Model {
 
-    /** 提示词版本：随提示词改动递增，写进记录用于将来的评测追溯。 */
-    public static final String PROMPT_VERSION = "2026.12.21-v2-小题级";
+    /**
+     * 提示词版本：随提示词改动递增，写进记录用于将来的评测追溯。
+     * v3：识别改成切条并行 + 按框重叠去重（老逻辑会把三分之二的题误删掉），
+     * 旧缓存是缺题的，必须让缓存键失效重判。
+     */
+    public static final String PROMPT_VERSION = "2026.12.22-v3-分带去重";
 
-    /** 极速模式把整页横向切成几条并行请求；条数越多单条越快，但请求数也越多。 */
-    public static final int ULTRA_BANDS = 3;
+    /**
+     * 识别切成几条并行：整页一次识别在大图上要 60~120 秒，真机实测会顶到超时；
+     * 分条后单条输出变短，墙钟时间明显下降。
+     * 条数不能调大：服务端并发超过 3 条重识图请求会返回 529（集群过载）。
+     */
+    public static final int RECOGNIZE_BANDS = 3;
 
     /** 一次批改（或一次解析）累计的 token 用量，用于给用户看真实消耗。极速模式多条并行会并发累加。 */
     static long tokIn = 0, tokOut = 0;
@@ -136,15 +144,6 @@ public class Model {
             + "\"confidence\":0.0,\"reason\":\"一句话依据\"}]}"
             + "规则：等价形式（0.5 与 1/2、带不带单位）判 right；形式不同但数学上等价判 right；"
             + "无法确定必须是 unsure，禁止硬判。每一题都要返回一条，no 必须与输入一致。";
-
-    /** 极速模式：读图 + 求解 + 判分一次视觉调用完成；紧凑数组输出，省时间也省 token。 */
-    static final String FAST_GRADE = "你是数学阅卷机。读图完成三件事：找出每一道小题、算出正确答案、判断学生作答对错。"
-            + "只输出一个 JSON 对象，不要解释、不要代码块。"
-            + "输出格式：{\"q\":[[题号,学生作答原文,right|wrong|unsure,正确答案,x,y,w,h],...]}"
-            + "说明：①题号从 1 开始按阅读顺序连续编号；②x,y,w,h 是该小题（含作答）的归一化坐标，取 0~1000 的整数；"
-            + "③学生没写答案时第 2 项填空字符串；④看不清或拿不准的题不要输出。"
-            + "判分规则：先独立算出正确答案再比对，不要被学生答案带偏；等价形式（0.5 与 1/2、带不带单位）判 right；"
-            + "学生作答与正确答案数学上不一致判 wrong；确实无法判断才写 unsure。";
 
     static final String EXPLAIN = "你是讲解器。给你一道数学题和之前的参考答案。"
             + "请先独立重新求解，核对参考答案是否正确，再给出解题过程。"
@@ -269,107 +268,168 @@ public class Model {
         return map;
     }
 
-    /* ---------------- 极速模式：一次视觉调用完成识别 + 求解 + 判分 ---------------- */
+    /* ---------------- 分带识别：整页切条并行识别 ---------------- */
 
     /**
-     * 极速批改：返回按阅读顺序编号的题目数组，每题含
-     * no / student_answer / verdict / ref_answer / box（归一化坐标）。
-     * bands > 1 时把整页按横向切成若干条，带重叠并行请求再合并去重，
-     * 单条输出 token 变少，墙钟时间大幅缩短。
+     * 统计每一行的墨水量（降采样到约 160 列宽，统计明显比纸面暗的像素）。
+     * 用来在空白行处下刀切带：试卷各大题之间本来就有空隙，切在空隙上不会把一道题劈成两半。
      */
-    public static JSONArray gradeFast(Store db, File img, int bands) throws Exception {
-        if (bands < 1) bands = 1;
-        List<JSONObject> all = new ArrayList<>();
-        if (bands == 1) {
-            byte[] raw = readAll(img);
-            JSONArray arr = fastItems(db, raw, null);
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject q = fastItem(arr.optJSONArray(i), 0, 0, 1, 1);
-                if (q != null) all.add(q);
+    static int[] rowInk(Bitmap bm) {
+        final int W = bm.getWidth(), H = bm.getHeight();
+        int[] ink = new int[H];
+        int step = Math.max(1, W / 160);
+        for (int y = 0; y < H; y++) {
+            int n = 0;
+            for (int x = 0; x < W; x += step) {
+                int p = bm.getPixel(x, y);
+                int r = (p >> 16) & 0xff, g = (p >> 8) & 0xff, b = p & 0xff;
+                // 文字明显比纸面暗；阈值放高一点，免得把阴影和灰底算成墨水
+                if ((r * 299 + g * 587 + b * 114) / 1000 < 170) n++;
             }
-        } else {
-            Bitmap bm = BitmapFactory.decodeFile(img.getAbsolutePath());
-            if (bm == null) throw new Exception("图片解码失败");
-            final int W = bm.getWidth(), H = bm.getHeight();
-            if (W <= 0 || H <= 0) throw new Exception("图片尺寸异常");
-            if (H < bands * 160) bands = Math.max(1, H / 160);   // 图太矮就不硬切
-            final int overlap = (int) (H * 0.05);
-            ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, bands));
-            List<Future<List<JSONObject>>> futs = new ArrayList<>();
-            for (int bi = 0; bi < bands; bi++) {
-                final int top = Math.max(0, bi * H / bands - overlap);
-                final int bottom = Math.min(H, (bi + 1) * H / bands + overlap);
-                final int coreLo = bi * H / bands;
-                final int coreHi = (bi + 1) * H / bands;
-                final int idx = bi, total = bands;
-                final Bitmap strip = Bitmap.createBitmap(bm, 0, top, W, bottom - top);
-                futs.add(pool.submit(new Callable<List<JSONObject>>() {
-                    public List<JSONObject> call() throws Exception {
-                        byte[] raw = jpeg(strip, 72);
-                        String extra = "这张图是整页试卷的第 " + (idx + 1) + "/" + total + " 条（从上到下），"
-                                + "只输出落在这一条里的题。";
-                        JSONArray arr = fastItems(db, raw, extra);
-                        List<JSONObject> out = new ArrayList<>();
-                        double oy = (double) top / H, sy = (double) (bottom - top) / H;
-                        for (int k = 0; k < arr.length(); k++) {
-                            JSONObject q = fastItem(arr.optJSONArray(k), 0, oy, 1, sy);
-                            if (q == null) continue;
-                            JSONObject box = q.optJSONObject("box");
-                            double cy = (box.optDouble("y", 0) + box.optDouble("h", 0) / 2) * H;
-                            // 只保留中心落在本条核心区的题，避免相邻条重复
-                            if (cy >= coreLo && (cy < coreHi || idx == total - 1)) out.add(q);
-                        }
-                        return out;
-                    }
-                }));
-            }
-            Exception firstErr = null;
-            for (Future<List<JSONObject>> f : futs) {
-                try {
-                    all.addAll(f.get());
-                } catch (Exception e) {
-                    Throwable c = e.getCause() == null ? e : e.getCause();
-                    if (firstErr == null) firstErr = c instanceof Exception ? (Exception) c : new Exception(c.toString());
-                    log("极速分条失败：" + (c.getMessage() == null ? c.toString() : c.getMessage()));
-                }
-            }
-            pool.shutdown();
-            if (all.isEmpty() && firstErr != null) throw firstErr;
+            ink[y] = n;
         }
-
-        return mergeFastQuestions(all);
+        return ink;
     }
 
-    /** 极速模式合并：按阅读顺序（y 量化成行、同行从左到右）排序并重新编号 1..N。 */
-    static JSONArray mergeFastQuestions(List<JSONObject> all) {
-        Collections.sort(all, new Comparator<JSONObject>() {
-            public int compare(JSONObject a, JSONObject b) {
-                JSONObject ba = a.optJSONObject("box"), bb = b.optJSONObject("box");
-                double ya = ba == null ? 0 : ba.optDouble("y", 0) + ba.optDouble("h", 0) / 2;
-                double yb = bb == null ? 0 : bb.optDouble("y", 0) + bb.optDouble("h", 0) / 2;
-                long ra = Math.round(ya / 0.025), rb = Math.round(yb / 0.025);
-                if (ra != rb) return Long.compare(ra, rb);
-                double xa = ba == null ? 0 : ba.optDouble("x", 0);
-                double xb = bb == null ? 0 : bb.optDouble("x", 0);
-                return Double.compare(xa, xb);
+    /**
+     * 分带识别：把整页切成若干条并行送识图模型，合并成整页的题目数组。
+     * maxBands 是并发条数上限（服务端并发太高会返回 529，别调太大）。
+     */
+    public static JSONArray recognizeBanded(Store db, File img, int maxBands) throws Exception {
+        return runBands(db, img, maxBands);
+    }
+
+    /**
+     * 分带识别的公共实现：切条 → 并行识别 → 坐标换算 → 合并去重。
+     */
+    static JSONArray runBands(Store db, File img, int maxBands) throws Exception {
+        Bitmap bm = BitmapFactory.decodeFile(img.getAbsolutePath());
+        if (bm == null) throw new Exception("图片解码失败");
+        final int W = bm.getWidth(), H = bm.getHeight();
+        if (W <= 0 || H <= 0) throw new Exception("图片尺寸异常");
+
+        int[] ink = rowInk(bm);
+        int[] cuts = Bands.cutRows(ink, maxBands);
+        List<int[]> ranges = new ArrayList<int[]>();
+        int prev = 0;
+        for (int c : cuts) {
+            if (c > prev) ranges.add(new int[]{prev, c});
+            prev = c;
+        }
+        if (prev < H) ranges.add(new int[]{prev, H});
+
+        // 整页没内容（纯空白）的条直接跳过，不发请求：省时间也省 token
+        final List<int[]> live = new ArrayList<int[]>();
+        final List<Bitmap> strips = new ArrayList<Bitmap>();
+        final List<Integer> inkRows = new ArrayList<Integer>();
+        for (int i = 0; i < ranges.size(); i++) {
+            int[] r = ranges.get(i);
+            int rows = 0;
+            for (int y = r[0]; y < r[1]; y++) if (ink[y] > 0) rows++;
+            if (rows == 0) {
+                log("第 " + (i + 1) + "/" + ranges.size() + " 条是空白，跳过");
+                continue;
             }
-        });
+            live.add(r);
+            strips.add(Bitmap.createBitmap(bm, 0, r[0], W, r[1] - r[0]));
+            inkRows.add(Integer.valueOf(rows));
+        }
+        if (live.isEmpty()) throw new Exception("这张图片上没有识别到任何内容，请换一张有题目的照片");
+
+        final int total = live.size();
+        ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, total));
+        List<Future<JSONArray>> futs = new ArrayList<Future<JSONArray>>();
+        for (int i = 0; i < total; i++) {
+            final int idx = i;
+            final int[] r = live.get(i);
+            final Bitmap strip = strips.get(i);
+            final int rows = inkRows.get(i).intValue();
+            futs.add(pool.submit(new Callable<JSONArray>() {
+                public JSONArray call() throws Exception {
+                    JSONArray arr = bandRun(db, strip, r[0], r[1], H, idx + 1, total, 0);
+                    // 这一条明明有内容却什么都没识别出来 —— 不能再往下走，否则会静默丢题
+                    if (arr.length() == 0 && rows >= (r[1] - r[0]) * Bands.INK_RATIO_NEED) {
+                        throw new Exception("第 " + (idx + 1) + "/" + total
+                                + " 条没能识别出题目（模型返回空），请重试或换一张更清晰的照片");
+                    }
+                    return arr;
+                }
+            }));
+        }
+
+        List<JSONObject> all = new ArrayList<JSONObject>();
+        Exception firstErr = null;
+        for (Future<JSONArray> f : futs) {
+            try {
+                JSONArray a = f.get();
+                for (int i = 0; i < a.length(); i++) {
+                    JSONObject o = a.optJSONObject(i);
+                    if (o != null) all.add(o);
+                }
+            } catch (Exception e) {
+                Throwable c = e.getCause() == null ? e : e.getCause();
+                Exception ex = (c instanceof Exception) ? (Exception) c : new Exception(String.valueOf(c));
+                if (firstErr == null) firstErr = ex;
+                log("分条识别失败：" + ex.getMessage());
+            }
+        }
+        pool.shutdown();
+        // 有一条失败就整卷失败：宁可报错，也不能给一份缺题的批改结果
+        if (firstErr != null) throw firstErr;
+        return Bands.merge(all);
+    }
+
+    /**
+     * 识别一条带。返回空就换更严格的提示重试一次；还是空就把这条上下二分各试一次。
+     * 返回的条目坐标已经换算成整页归一化坐标。
+     */
+    static JSONArray bandRun(Store db, Bitmap strip, int top, int bottom, int H,
+                             int label, int total, int depth) throws Exception {
+        byte[] raw = jpeg(strip, 72);
+        String hint = "这张图是整页试卷的第 " + label + "/" + total + " 条（从上到下），只输出落在这一条里的题。";
+        JSONArray arr = callStrip(db, raw, hint, top, bottom, H);
+        if (arr.length() > 0 || depth >= 2) return arr;
+
+        // 换更严格的提示再试一次
+        arr = callStrip(db, raw, hint
+                + "注意：逐行扫描，把这一条里的每一道小题都列出来，一道都不能漏；这一条确实没有题才返回空数组。",
+                top, bottom, H);
+        if (arr.length() > 0) return arr;
+
+        // 还是空：上下两半各识别一次
+        int mid = top + (bottom - top) / 2;
+        if (mid <= top || mid >= bottom) return arr;
+        int w = strip.getWidth();
+        JSONArray a = bandRun(db, Bitmap.createBitmap(strip, 0, 0, w, mid - top),
+                top, mid, H, label, total, depth + 1);
+        JSONArray b = bandRun(db, Bitmap.createBitmap(strip, 0, mid - top, w, bottom - mid),
+                mid, bottom, H, label, total, depth + 1);
         JSONArray out = new JSONArray();
-        for (int i = 0; i < all.size(); i++) {
-            JSONObject q = all.get(i);
-            try { q.put("no", i + 1); } catch (Exception ignored) { }
-            out.put(q);
+        for (int i = 0; i < a.length(); i++) out.put(a.opt(i));
+        for (int i = 0; i < b.length(); i++) out.put(b.opt(i));
+        return out;
+    }
+
+    /** 送一条图片去识别，并把坐标换算到整页。 */
+    static JSONArray callStrip(Store db, byte[] raw, String hint,
+                                int top, int bottom, int H) throws Exception {
+        double oy = (double) top / H;
+        double sy = (double) (bottom - top) / H;
+        JSONArray out = new JSONArray();
+        JSONArray arr = recognizeStrip(db, raw, hint);
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject q = mapStripItem(arr.optJSONObject(i), oy, sy);
+            if (q != null) out.put(q);
         }
         return out;
     }
 
-    /** 极速模式单次调用：把 JPEG 字节连同提示词发给识图模型，返回原始条目数组。 */
-    static JSONArray fastItems(Store db, byte[] raw, String extra) throws Exception {
+    /** 识别一条分带，返回题目数组（坐标是这条图片自己的 0~1）。 */
+    static JSONArray recognizeStrip(Store db, byte[] raw, String hint) throws Exception {
         JSONArray content = new JSONArray();
         JSONObject t = new JSONObject();
         t.put("type", "text");
-        t.put("text", "读这张试卷图片，逐题给出学生作答、对错、正确答案和位置。"
-                + (extra == null ? "" : extra));
+        t.put("text", "识别这张试卷上的每一道题，给出题干、学生作答、题型和位置。" + hint);
         content.put(t);
         JSONObject im = new JSONObject();
         im.put("type", "image_url");
@@ -378,40 +438,38 @@ public class Model {
         u.put("url", "data:image/jpeg;base64," + Base64.encodeToString(raw, Base64.NO_WRAP));
         im.put("image_url", u);
         content.put(im);
-        // 一条分带可能含多道题，紧凑数组输出也要 8000+ token；6000 会让 M3.1-Flash 思考后被截断
-        JSONObject j = chatJson(db, db.modelVision(), FAST_GRADE, content, null, 12000, "low", TIMEOUT_RECOGNIZE);
-        JSONArray arr = j.optJSONArray("q");
-        if (arr == null) arr = j.optJSONArray("results");
-        if (arr == null) arr = j.optJSONArray("questions");
+        JSONObject j = chatJson(db, db.modelVision(), RECOGNIZE, content, null, 20000, "low", TIMEOUT_RECOGNIZE);
+        JSONArray arr = j.optJSONArray("questions");
         return arr == null ? new JSONArray() : arr;
     }
 
-    /** 把一条 [题号, 作答, 判定, 答案, x, y, w, h] 转成记录用 JSON；坐标从 0~1000 换算到整页 0~1。 */
-    static JSONObject fastItem(JSONArray it, double ox, double oy, double sx, double sy) {
-        if (it == null || it.length() < 4) return null;
+    /** 把一条图片里的归一化坐标换算到整页。 */
+    static JSONObject mapStripItem(JSONObject q, double oy, double sy) {
+        if (q == null) return null;
         try {
-            JSONObject q = new JSONObject();
-            q.put("student_answer", it.isNull(1) ? "" : it.optString(1, ""));
-            String v = it.optString(2, "").trim().toLowerCase();
-            if (v.startsWith("r") || "对".equals(v) || "正确".equals(v)) v = "right";
-            else if (v.startsWith("w") || "错".equals(v) || "错误".equals(v)) v = "wrong";
-            else v = "unsure";
-            q.put("verdict", v);
-            q.put("ref_answer", it.isNull(3) ? "" : it.optString(3, ""));
-            double x = it.optDouble(4, 0), y = it.optDouble(5, 0), w = it.optDouble(6, 0), h = it.optDouble(7, 0);
-            JSONObject box = new JSONObject();
-            box.put("x", clamp01(ox + x / 1000.0 * sx));
-            box.put("y", clamp01(oy + y / 1000.0 * sy));
-            box.put("w", clamp01(w / 1000.0 * sx));
-            box.put("h", clamp01(h / 1000.0 * sy));
-            q.put("box", box);
+            JSONObject box = q.optJSONObject("box");
+            if (box != null) {
+                JSONObject b = new JSONObject();
+                b.put("x", box.optDouble("x", 0));
+                b.put("y", oy + box.optDouble("y", 0) * sy);
+                b.put("w", box.optDouble("w", 0));
+                b.put("h", box.optDouble("h", 0) * sy);
+                q.put("box", b);
+            }
+            JSONObject ab = q.optJSONObject("answer_box");
+            if (ab != null) {
+                JSONObject b = new JSONObject();
+                b.put("x", ab.optDouble("x", 0));
+                b.put("y", oy + ab.optDouble("y", 0) * sy);
+                b.put("w", ab.optDouble("w", 0));
+                b.put("h", ab.optDouble("h", 0) * sy);
+                q.put("answer_box", b);
+            }
             return q;
         } catch (Exception e) {
             return null;
         }
     }
-
-    static double clamp01(double v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
     static byte[] jpeg(Bitmap bm, int quality) {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();

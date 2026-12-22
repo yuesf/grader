@@ -32,6 +32,8 @@ javac -encoding UTF-8 -nowarn -cp build/android.jar -d build/test \
   java/com/yuesf/grader/Grade.java \
   java/com/yuesf/grader/RecognizeCheck.java \
   java/com/yuesf/grader/Model.java \
+  java/com/yuesf/grader/Bands.java \
+  java/com/yuesf/grader/DeviceModel.java \
   java/com/yuesf/grader/Store.java \
   test/com/yuesf/grader/CoreTest.java
 
