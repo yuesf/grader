@@ -40,6 +40,7 @@ javac -encoding UTF-8 --release 11 -nowarn \
   java/com/yuesf/grader/DeviceModel.java \
   java/com/yuesf/grader/Handshake.java \
   java/com/yuesf/grader/AuthProbe.java \
+  java/com/yuesf/grader/CapabilityProbe.java \
   java/com/yuesf/grader/Overlay.java \
   java/com/yuesf/grader/Diag.java \
   java/com/yuesf/grader/RecognizeCheck.java \

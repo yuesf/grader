@@ -1513,24 +1513,24 @@ public class MainActivity extends Activity implements Overlay.Listener {
                 StringBuilder sb = new StringBuilder();
                 sb.append("握手：").append(Handshake.lastDetail);
                 sb.append(hs ? "\n已拿到运行凭证" : "\n未拿到运行凭证");
-                // 把 runtime_id 放不同头里的组合全试一遍，一次说清缺什么
-                if (hs) {
-                    sb.append("\n\n— 鉴权组合探测 —");
-                    for (AuthProbe.Result r : AuthProbe.probeAll(this)) {
-                        sb.append("\n").append(r.toString());
+                // 18791 才是端侧多模态能力入口（走 App 身份 ACL，不要账号级 key）
+                sb.append("\n\n— 18791 能力路由（App 身份）—");
+                java.util.List<CapabilityProbe.Result> cap = CapabilityProbe.probeAll(this);
+                for (CapabilityProbe.Result r : cap) sb.append("\n").append(r.toString());
+                // 完整结果写进诊断日志，弹窗放不下
+                try {
+                    java.io.File dir = android.os.Environment.getExternalStoragePublicDirectory("Download");
+                    java.io.FileWriter fw = new java.io.FileWriter(new java.io.File(dir, "grader-cap-probe.txt"), true);
+                    fw.write("=== " + new java.util.Date() + " ===\n");
+                    for (CapabilityProbe.Result r : cap) fw.write(r.toString() + "\n");
+                    fw.close();
+                    if (hs) {
+                        java.io.FileWriter fw2 = new java.io.FileWriter(new java.io.File(dir, "grader-auth-probe.txt"), true);
+                        fw2.write("=== " + new java.util.Date() + " ===\n");
+                        for (AuthProbe.Result r : AuthProbe.probeAll(this)) fw2.write(r.toString() + "\n");
+                        fw2.close();
                     }
-                    // 完整结果写进诊断日志，弹窗放不下
-                    try {
-                        // 写到公共下载目录，方便直接从电脑拉
-                        java.io.File out = new java.io.File(
-                                android.os.Environment.getExternalStoragePublicDirectory("Download"),
-                                "grader-auth-probe.txt");
-                        java.io.FileWriter fw = new java.io.FileWriter(out, true);
-                        fw.write("=== " + new java.util.Date() + " ===\n");
-                        for (AuthProbe.Result r : AuthProbe.probeAll(this)) fw.write(r.toString() + "\n");
-                        fw.close();
-                    } catch (Exception ignored) { }
-                }
+                } catch (Exception ignored) { }
                 final String rep = sb.toString();
                 runOnUiThread(() -> dialog("端侧通道", rep));
             }).start();

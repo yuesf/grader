@@ -96,11 +96,49 @@ public class Handshake implements DeviceModel.CredentialProvider {
         }
     }
 
-    /** 调 query：content://com.stepos.ability.mcp/handshake。返回第一行文本。 */
-    public static String query(Context ctx) {
+    /**
+     * 用自选 api_key 建立本地身份绑定。
+     *
+     * 反编译自 McpHandshakeProvider.query()：
+     *   selection == "api_key" 时，从 selectionArgs 取第一个非空字符串作为 key，
+     *   调 identityResolver().b(uid, package) 得到 AppIdentity，
+     *   再调 identityRegistry().a(key, identity, uid) 把 key 绑定到本地身份。
+     * 之后 8765 的 BoundIdentityKeyValidator 用 registry.d(key) 命中绑定，
+     * 直接放行，不查云端 —— 这就是「本地模型不需要账号级 key」的实现。
+     */
+    public static String bindApiKey(Context ctx, String key) {
         try {
             ContentResolver cr = ctx.getContentResolver();
-            Cursor c = cr.query(Uri.parse(URI_HANDSHAKE), null, null, null, null);
+            Cursor c = cr.query(Uri.parse(URI_HANDSHAKE), null, "api_key", new String[]{key}, null);
+            if (c == null) return "";
+            try {
+                if (!c.moveToFirst()) return "";
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < c.getColumnCount(); i++) {
+                    String v = c.getString(i);
+                    if (v == null) continue;
+                    if (sb.length() > 0) sb.append(" | ");
+                    sb.append(c.getColumnName(i)).append("=").append(v);
+                }
+                return sb.toString();
+            } finally {
+                c.close();
+            }
+        } catch (Throwable t) {
+            lastDetail = "bindApiKey 抛错：" + msg(t);
+            return "";
+        }
+    }
+
+    /** 调 query：content://com.stepos.ability.mcp/handshake。返回第一行文本。 */
+    public static String query(Context ctx) {
+        return query(ctx, null, null);
+    }
+
+    public static String query(Context ctx, String selection, String[] args) {
+        try {
+            ContentResolver cr = ctx.getContentResolver();
+            Cursor c = cr.query(Uri.parse(URI_HANDSHAKE), null, selection, args, null);
             if (c == null) return "";
             try {
                 if (!c.moveToFirst()) return "";

@@ -95,6 +95,47 @@ public class AuthProbe {
         // 组合 5：runtime_id 裸放 Authorization（不带 Bearer 前缀）
         out.add(tryOne("Authorization 裸 runtime_id", head("Authorization", rid), rid, nonce));
 
+        // 组合 6：绑定表用的 key 可能是 runtime_id 的 SHA-256
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] dg = md.digest(rid.getBytes("utf-8"));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : dg) sb.append(String.format("%02x", b));
+            String h = sb.toString();
+            Map<String, String> h6 = head("Authorization", "Bearer " + h);
+            h6.put("zy-app-id", h);
+            out.add(tryOne("Bearer sha256(runtime_id)", h6, rid, nonce));
+        } catch (Exception ignored) { }
+
+        // 组合 7：sha256(runtime_id) 作为 zy-app-id，runtime_id 作 Bearer
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] dg = md.digest(rid.getBytes("utf-8"));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : dg) sb.append(String.format("%02x", b));
+            String h = sb.toString();
+            Map<String, String> h7 = head("Authorization", "Bearer " + rid);
+            h7.put("zy-app-id", h);
+            out.add(tryOne("Bearer runtime_id + zy-app-id=sha256", h7, rid, nonce));
+        } catch (Exception ignored) { }
+
+        // 组合 8：运行时令牌本体（App 自备的 Binder）之外的候选 —— 用 nonce 当 Bearer
+        if (!nonce.isEmpty()) {
+            Map<String, String> h8 = head("Authorization", "Bearer " + nonce);
+            out.add(tryOne("Bearer nonce", h8, rid, nonce));
+        }
+
+        // 组合 9/10（关键）：自选 api_key 通过 query(selection="api_key") 绑定本地身份，
+        // 再用它当 Bearer —— 命中 BoundIdentityKeyValidator 的本地绑定，完全不查云端。
+        String selfKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        String[] selForms = new String[]{"api_key", "api_key=?"};
+        for (String sel : selForms) {
+            String qr = Handshake.query(ctx, sel, new String[]{selfKey});
+            Result r = tryOne("自选key绑定(" + sel + ") + Bearer", head("Authorization", "Bearer " + selfKey), rid, nonce);
+            if (qr.isEmpty() && !r.err.isEmpty()) r = new Result(r.name + " [绑定失败]", r.status, r.body, r.err);
+            out.add(r);
+        }
+
         return out;
     }
 
