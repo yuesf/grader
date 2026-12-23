@@ -11,13 +11,17 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 18791 能力路由探针：以 App 身份（不是 shell）调本地多模态能力。
+ * 本地 HTTP 通道探针：以 App 身份实测，结果如实写日志，不编数据。
  *
- * 背景：18791 /multimodal/MultimodalAbility 是设备上真正的端侧多模态推理入口，
- * 鉴权是「进程级、按调用 App 身份（包名 + 证书 + 云端 rules.json）」，
- * 跟 8765 的账号级 api key 是两套独立机制。
- * 之前用 adb forward + curl 得到 403，调用方是 shell（UID 2000），不能代表 App 身份。
- * 这里以 com.yuesf.grader 的真实 App 身份实测，结果如实写日志，不编数据。
+ * 2026-12-23 反编译实测结论（推翻早期「18791 = 包名+证书 ACL」的推断）：
+ * - 18791 = com.stepos.stepclaw 的 StepOSProxyServer（默认端口 18791），
+ *   只是 127.0.0.1 上的透传代理，上游是 https://biz-gw.stepos.com/model-proxy。
+ *   它用 ROM 内置的 StepNet.CREDENTIALS_PROD 生成 zy-* 头与 HMAC-SHA256 zy-sign，
+ *   与调用方 App 的包名/证书无关。403 {"code":10014,"msg":"该应用无权访问此接口"}
+ *   是上游云端网关返回的，不是本地按包名做的 ACL。
+ * - 18790 = com.stepos.stepclaw 的 InterceptHttpServer（/hooks/* 钩子服务）。
+ * - 18800 = 独立本地服务，常见能力路径全 404。
+ * - 8765 = com.stepos.ability 的 MCP 网关，Bearer 校验必走云端账号 key 验证。
  */
 public class CapabilityProbe {
 
@@ -44,20 +48,20 @@ public class CapabilityProbe {
 
     public static List<Result> probeAll(Context ctx) {
         List<Result> out = new ArrayList<Result>();
-        String[] paths = new String[]{
+        // 18791 代理：多模态路径 + OpenAI 兼容路径 + 不存在的路径（区分 403 应用权限与 404 路由）
+        String[] proxyPaths = new String[]{
                 "/multimodal/MultimodalAbility",
                 "/multimodal/ChatAbility",
-                "/ability/AbilityInfo"
+                "/ability/AbilityInfo",
+                "/chat/completions",
+                "/v1/chat/completions"
         };
-        for (String p : paths) {
+        for (String p : proxyPaths) {
             out.add(post(18791, p, "{}", null));
         }
-        // 握手后再试一次：看看 runtime_id / 自选 key 绑定会不会影响 18791
-        String rid = Handshake.runtimeId;
-        if (rid != null && !rid.isEmpty()) {
-            String body = "{\"runtime_id\":\"" + rid + "\"}";
-            out.add(post(18791, "/multimodal/MultimodalAbility", body, null));
-        }
+        // 18790 hooks 服务 / 18800 未知服务的基线
+        out.add(post(18790, "/health", "{}", null));
+        out.add(post(18800, "/health", "{}", null));
         return out;
     }
 

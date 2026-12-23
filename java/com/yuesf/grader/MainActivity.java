@@ -1513,8 +1513,8 @@ public class MainActivity extends Activity implements Overlay.Listener {
                 StringBuilder sb = new StringBuilder();
                 sb.append("握手：").append(Handshake.lastDetail);
                 sb.append(hs ? "\n已拿到运行凭证" : "\n未拿到运行凭证");
-                // 18791 才是端侧多模态能力入口（走 App 身份 ACL，不要账号级 key）
-                sb.append("\n\n— 18791 能力路由（App 身份）—");
+                // 18791 是 ClawX 透传代理（上游 biz-gw.stepos.com/model-proxy），403 来自云端而非本地包名 ACL
+                sb.append("\n\n— 本地 HTTP 通道（App 身份）—");
                 java.util.List<CapabilityProbe.Result> cap = CapabilityProbe.probeAll(this);
                 for (CapabilityProbe.Result r : cap) sb.append("\n").append(r.toString());
                 // 完整结果写进诊断日志，弹窗放不下

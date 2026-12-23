@@ -35,8 +35,21 @@
   zy-app-ver-code/zy-app-ver-name/zy-client-type/zy-client-lang/zy-device-id/zy-device-model/
   zy-device-brand/zy-system-ver`。`zy-sign` 是 HMAC-SHA256，密钥来源（appSecret）待查。
 - **KeyValidator 四实现**：Remote（打云端 verify）/ BoundIdentity / Caching / AlwaysValid。
-  日志 `no handshake binding for this key, verify carries SELF identity`
-  → 有握手绑定的 key **不查云端**。
+  `BoundIdentityKeyValidator` (`Ln4/k.validate`) 精确字节码：**即使握手绑定命中，
+  也总是调用 `verifier.verify(key, identity)`**，自选 key 云端 403 → 8765 401。
+
+### 18791 纠偏（2026-12-23 中午，推翻「申请本地授权」方向）
+
+- 18791 = `com.stepos.stepclaw` 的 `StepOSProxyServer`（默认端口 18791），
+  **只是 127.0.0.1 透传代理**，上游 `https://biz-gw.stepos.com/model-proxy`；
+  用 ROM 内置 `StepNet.CREDENTIALS_PROD` 生成 `zy-*` 与
+  `HmacSha256(appId + nonce + timestamp + appSecret, appSecret)`，**与调用方包名/证书无关**。
+- 403 `{"code":10014,"msg":"该应用无权访问此接口"}` 来自上游云端（App 身份与 shell 身份结果逐字节一致），
+  **不是本地对 grader 的 ACL**；18790 是 `/hooks/*` 钩子服务，18800 路径全 404。
+- 「第三方应用授权管理」页是「管理授权给 Amoo 使用的第三方应用」的凭证列表，
+  **无添加 App 入口**；`IThirdPartyPermissionManager.authorize` 仍需 `KeyValidation`（账号 key）。
+- 端侧模型在 `com.stepos.aiengine` 的 `MultimodalAbility`，入口需 `signature|privileged|knownSigner`；
+  App Functions 只有 5 个包、无 VLM。**结论：不依赖账号级 key 直调端侧模型，目前在设备上无公开入口。**
 
 ### 已被证伪的结论（别再走）
 
