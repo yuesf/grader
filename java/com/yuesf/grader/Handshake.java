@@ -77,6 +77,7 @@ public class Handshake implements DeviceModel.CredentialProvider {
                 if (lastDetail.isEmpty()) lastDetail = "query 没有返回内容";
                 return false;
             }
+            nonce = pick(q, "nonce");
             String qDetail = "query -> " + q;
 
             // ---- 第二步：call 注册运行凭证 ----
@@ -129,6 +130,8 @@ public class Handshake implements DeviceModel.CredentialProvider {
     public static String runtimeId = "";
     /** 握手拿到的协议版本。 */
     public static int extensionVersion = -1;
+    /** 握手拿到的挑战码（nonce），后续 HTTP 请求要带。 */
+    public static String nonce = "";
 
     /**
      * 调 call("registerRuntimeV1") 注册运行凭证。
@@ -171,6 +174,16 @@ public class Handshake implements DeviceModel.CredentialProvider {
 
     /** 给阶跃做死亡绑定的占位 Binder：它只需要一个能 linkToDeath 的对象。 */
     public static class ProbeToken extends android.os.Binder {
+    }
+
+    /** 从 "k=v | k2=v2" 里取某个键的值。 */
+    static String pick(String text, String key) {
+        if (text == null) return "";
+        for (String part : text.split("\\|")) {
+            String t = part.trim();
+            if (t.startsWith(key + "=")) return t.substring(key.length() + 1).trim();
+        }
+        return "";
     }
 
     static String msg(Throwable t) {

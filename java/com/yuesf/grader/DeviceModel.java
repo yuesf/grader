@@ -305,9 +305,12 @@ public class DeviceModel {
         CredentialProvider cp = credentialProvider;
         String rid = cp == null ? "" : cp.runtimeId();
         if (rid != null && !rid.isEmpty()) {
+            // 握手凭证：runtime_id 既是运行时身份，也可能就是 Bearer 本身
             h.put("Authorization", "Bearer " + rid);
             h.put("zy-app-id", rid);
             h.put("X-Runtime-Id", rid);
+            h.put("zy-client-type", "android");
+            h.put("zy-timestamp", String.valueOf(System.currentTimeMillis()));
         } else {
             String key = lastStoreKey;
             if (key != null && !key.isEmpty()) h.put("Authorization", "Bearer " + key);
