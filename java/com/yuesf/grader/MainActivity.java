@@ -101,6 +101,8 @@ public class MainActivity extends Activity implements Overlay.Listener {
         super.onCreate(b);
         db = new Store(this);
         Model.setLogFile(new File(getFilesDir(), "net.log"));
+        // 端侧 MCP 握手：注册凭证提供者，让 DeviceModel 能拿到运行凭证
+        Handshake.install();
         migrateBase();
         if (Build.VERSION.SDK_INT < 29
                 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
@@ -1505,7 +1507,11 @@ public class MainActivity extends Activity implements Overlay.Listener {
             db.setDeviceMcpKey(dkey.getText().toString().trim());
             toast("正在探测端侧通道…");
             new Thread(() -> {
-                final String rep = DeviceModel.statusText(db);
+                // 先握手换运行凭证，再探端侧 MCP 通道
+                Handshake.probe(this);
+                final boolean hs = Handshake.runtimeId != null && !Handshake.runtimeId.isEmpty();
+                final String rep = DeviceModel.statusText(db) + "\n\n握手：" + Handshake.lastDetail
+                        + (hs ? "\n已拿到运行凭证" : "\n未拿到运行凭证");
                 runOnUiThread(() -> dialog("端侧通道", rep));
             }).start();
         });

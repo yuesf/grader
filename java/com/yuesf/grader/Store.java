@@ -28,6 +28,8 @@ public class Store {
             "recognizer", "deviceMcpKey"};
 
     private final SharedPreferences sp;
+    /** 应用 Context，端侧握手要用（ContentResolver.call 需要 Context）。 */
+    private final Context appContext;
     private final File recordsDir;
     private final File qRecordsDir;
     public final File pagesDir;
@@ -38,6 +40,7 @@ public class Store {
     private final JSONObject cfg = new JSONObject();
 
     public Store(Context c) {
+        appContext = c.getApplicationContext();
         sp = c.getSharedPreferences("grader", Context.MODE_PRIVATE);
         recordsDir = new File(c.getFilesDir(), "records");
         if (!recordsDir.exists()) recordsDir.mkdirs();
@@ -132,6 +135,9 @@ public class Store {
         try { cfg.put(k, v == null ? "" : v); } catch (Exception ignored) { return false; }
         return saveAll();
     }
+
+    /** 应用 Context，供端侧握手等需要 ContentResolver 的场合使用。 */
+    public Context ctx() { return appContext; }
 
     public String apiBase() { return get("apiBase", ""); }
     public String apiKey() { return get("apiKey", ""); }

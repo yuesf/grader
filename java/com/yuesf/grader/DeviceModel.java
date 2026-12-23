@@ -56,31 +56,58 @@ public class DeviceModel {
     public static String lastDetail = "";
 
     /**
+     * 凭证提供者：握手换来的运行凭证。
+     * 用接口隔离，是为了让 JVM 单测不必编译依赖 android.os.Binder 的 Handshake 类。
+     */
+    public interface CredentialProvider {
+        /** 握手换凭证；成功返回运行凭证 id，失败返回空串。 */
+        String runtimeId();
+        /** 最近一次失败原因，如实展示。 */
+        String detail();
+    }
+
+    /** 当前的凭证提供者，由 Handshake 在 App 启动时注入。 */
+    static CredentialProvider credentialProvider = null;
+
+    /**
      * 探测端侧通道是否可用。
      * 返回 READY / NO_KEY / DENIED / NO_SERVICE，细节看 lastDetail。
      */
     public static int probe(Store db) {
         lastDetail = "";
-        String key = db.deviceMcpKey();
-        if (key == null || key.trim().isEmpty()) {
-            lastDetail = "还没填端侧密钥（手机 AI 空间 → 连接外部 Agent → 扫码签发）";
-            return NO_KEY;
-        }
+        lastStoreKey = db.deviceMcpKey();
         try {
-            HttpURLConnection c = open("");
-            // 只探测端口与鉴权：用 initialize 打一发，200 说明密钥被接受
-            Resp r = post(c, initBody(), bearer(key));
-            if (r.status == 200) {
-                lastDetail = "已连接，密钥有效";
-                return READY;
-            }
-            if (r.status == 401 || r.status == 403) {
-                lastDetail = "密钥被拒（HTTP " + r.status + "）："
-                        + (r.body == null || r.body.isEmpty() ? "无响应体" : cut(r.body, 160));
+            // 第一步：握手换运行凭证（不需要预置密钥，靠 App 身份换）
+            CredentialProvider cp = credentialProvider;
+            if (cp != null && cp.runtimeId() != null && !cp.runtimeId().isEmpty()) {
+                // 第二步：带着运行凭证打 initialize，200 说明通道真的通了
+                HttpURLConnection c = open("");
+                Resp r = post(c, initBody(), authHeaders());
+                if (r.status == 200) {
+                    lastDetail = "已连接（握手凭证 " + cut(cp.runtimeId(), 12) + "… 生效）";
+                    return READY;
+                }
+                // 握手成功 = 身份被设备认可；但 8765 认的是「账号级 api key」，
+                // 那是阶跃云端登录态的凭据，不是握手能换到的 runtime_id。
+                lastDetail = "握手成功（身份已认可），但 8765 仍要「账号级 api key」"
+                        + "（HTTP " + r.status + "）。runtime_id 只是运行时身份标识，不是 Bearer。";
                 return DENIED;
             }
-            lastDetail = "设备 MCP 服务返回 HTTP " + r.status;
-            return NO_SERVICE;
+            // 握手没成，退回「手填 Bearer」的老路
+            String key = db.deviceMcpKey();
+            if (key != null && !key.trim().isEmpty()) {
+                HttpURLConnection c = open("");
+                Resp r = post(c, initBody(), bearer(key));
+                if (r.status == 200) {
+                    lastDetail = "已连接（用手填的 Bearer）";
+                    return READY;
+                }
+                lastDetail = "Bearer 被拒（HTTP " + r.status + "）：" + cut(r.body, 160);
+                return DENIED;
+            }
+            lastDetail = "握手没通过，也没有可用的 Bearer。"
+                    + (cp == null ? "（未接入握手）" : cp.detail());
+            return NO_KEY;
         } catch (Exception e) {
             lastDetail = "连不上设备 MCP 服务（" + HOST + ":" + PORT + "）：" + msg(e);
             return NO_SERVICE;
@@ -112,9 +139,12 @@ public class DeviceModel {
      * 端侧模型只吃整页图（它自己做不了切条），一次一张图，不并发。
      */
     public static JSONArray recognize(Store db, File img) throws Exception {
-        String key = db.deviceMcpKey();
-        if (key == null || key.trim().isEmpty())
-            throw new Exception("端侧识别没开：还没填端侧密钥。到「设置 → 端侧模型」填手机签发的 Bearer 密钥。");
+        // 凭证：优先用握手换来的运行凭证，没有再用手填的 Bearer
+        CredentialProvider cp = credentialProvider;
+        if ((cp == null || cp.runtimeId() == null || cp.runtimeId().isEmpty())
+                && (db.deviceMcpKey() == null || db.deviceMcpKey().trim().isEmpty()))
+            throw new Exception("端侧识别没开：握手没通过，也没有可用的 Bearer 密钥。"
+                    + (cp == null ? "（未接入握手）" : cp.detail()));
 
         Bitmap bm = BitmapFactory.decodeFile(img.getAbsolutePath());
         if (bm == null) throw new Exception("图片解码失败");
@@ -122,12 +152,12 @@ public class DeviceModel {
         bm.recycle();
 
         HttpURLConnection c = open("");
-        Resp init = post(c, initBody(), bearer(key));
+        Resp init = post(c, initBody(), authHeaders());
         if (init.status != 200) {
             throw new Exception("端侧服务拒绝连接（HTTP " + init.status + "）："
                     + (init.body == null || init.body.isEmpty() ? "无响应体" : cut(init.body, 200)));
         }
-        Map<String, String> h = bearer(key);
+        Map<String, String> h = authHeaders();
         String sid = init.sessionId;
         if (sid != null && !sid.isEmpty()) h.put("Mcp-Session-Id", sid);
 
@@ -260,6 +290,33 @@ public class DeviceModel {
         h.put("Authorization", "Bearer " + key);
         return h;
     }
+
+    /**
+     * 鉴权头：优先用握手换来的运行凭证（runtime_id），没有就用手填的 Bearer。
+     * 阶跃 MCP 的完整头清单（反编译自 ability 1.5.1）：
+     *   Authorization / zy-nonce / zy-sign / zy-timestamp / zy-trace-id /
+     *   zy-app-id / zy-app-ver-code / zy-app-ver-name / zy-client-type /
+     *   zy-client-lang / zy-device-id / zy-device-model / zy-device-brand / zy-system-ver
+     * 其中 zy-sign 是 HMAC-SHA256 签名、zy-nonce 来自握手 —— 这部分需要 App 侧持有
+     * 阶跃下发的签名密钥才能算，目前先按最小可用集（Authorization + 运行凭证）试。
+     */
+    static Map<String, String> authHeaders() {
+        Map<String, String> h = new HashMap<String, String>();
+        CredentialProvider cp = credentialProvider;
+        String rid = cp == null ? "" : cp.runtimeId();
+        if (rid != null && !rid.isEmpty()) {
+            h.put("Authorization", "Bearer " + rid);
+            h.put("zy-app-id", rid);
+            h.put("X-Runtime-Id", rid);
+        } else {
+            String key = lastStoreKey;
+            if (key != null && !key.isEmpty()) h.put("Authorization", "Bearer " + key);
+        }
+        return h;
+    }
+
+    /** probe/recognize 时暂存一下 Store 的 key，供 authHeaders 兜底。 */
+    static String lastStoreKey = "";
 
     static String initBody() {
         JSONObject o = new JSONObject();

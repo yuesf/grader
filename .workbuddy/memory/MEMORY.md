@@ -15,7 +15,45 @@
 - 识别必须**切条并行**（`Model.RECOGNIZE_BANDS = 3`）：整页一次识别在大图上要 60~120s 会超时；
   **并发不能超过 3**，服务端超了返回 529。
 
-## 端侧模型：结论已定（2026-12-22 真机实测）
+## 端侧模型：握手已通（2026-12-23 上午真机实测）
+
+> **握手完全跑通，不靠预置密钥、不靠伪造证书。只剩「账号级 api key」一块。**
+
+- **握手入口**：`content://com.stepos.ability.mcp/handshake`（**注意有 /handshake 后缀**）
+  —— `com.stepos.ability` 的 `McpHandshakeProvider`，exported=true 且**无任何 permission**。
+- **query()**：无参；只认 App 身份（UID ≥ 10000），shell 调用只回 "No result found"；
+  返回 `port=8765` + `nonce`。
+- **call()**：`method="registerRuntimeV1"`，extras 带 `runtime_token`(App 自备 Binder) +
+  `caller_package`；返回 `runtime_id`(UUID) + `extension_version`。
+- **两种凭据不是一回事**：
+  | | 来源 | 用途 |
+  |---|---|---|
+  | `runtime_id` | 握手自签（App 身份 → 设备签发） | 运行时身份标识 |
+  | Bearer `api key` | 阶跃云端**账号登录态**（`McpLoginSessionProvider.current()`） | 8765 的 HTTP 鉴权 |
+  → 后者 App 拿不到，**仍需阶跃，但跟证书/签名无关**。
+- **MCP 完整头清单**：`Authorization` + `zy-nonce/zy-sign/zy-timestamp/zy-trace-id/zy-app-id/
+  zy-app-ver-code/zy-app-ver-name/zy-client-type/zy-client-lang/zy-device-id/zy-device-model/
+  zy-device-brand/zy-system-ver`。`zy-sign` 是 HMAC-SHA256，密钥来源（appSecret）待查。
+- **KeyValidator 四实现**：Remote（打云端 verify）/ BoundIdentity / Caching / AlwaysValid。
+  日志 `no handshake binding for this key, verify carries SELF identity`
+  → 有握手绑定的 key **不查云端**。
+
+### 已被证伪的结论（别再走）
+
+- **伪造签名证书**：Android 比公钥指纹，公钥由私钥唯一决定 → 阶跃私钥拿不到；
+  `signature|privileged` 双重门禁 + 同名包装不上；最根本是 8765 认的是 key+设备账号，
+  **从头到尾没提证书** → 伪造签名换不出 Bearer。详见交接文档 §15。
+- **`caller_app` 唯一索引**：真实是 `(user_id, package_name)`，
+  不是 `(package_name, signature_digest)`；`signature_digest` 是握手时 INSERT 进去的留档。
+- **knownSigner / knownCerts**：`ACCESS_AGENT_SERVICE` 是 `0x08000012`（含 knownSigner），
+  knownCerts 两个摘要都不是 ability 自己，但比对证书摘要仍需私钥 → **对我们无效**。
+
+### 上一轮（已过时）
+
+> 2026-12-22 的结论「通道通、代码通，卡在密钥 / 必须去问阶跃签发」已被 12-23 的握手成果取代：
+> 密钥分两种，签名/证书这条线彻底作废。
+
+## 端侧模型：2026-12-22 存档结论（已被上条取代）
 
 > **通道通、代码通，卡在密钥。**
 
