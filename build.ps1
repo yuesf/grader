@@ -72,6 +72,7 @@ $srcs = @(
     "java\com\yuesf\grader\Model.java",
     "java\com\yuesf\grader\Bands.java",
     "java\com\yuesf\grader\DeviceModel.java",
+    "java\com\yuesf\grader\AccountAuth.java",
     "java\com\yuesf\grader\Handshake.java",
     "java\com\yuesf\grader\AuthProbe.java",
     "java\com\yuesf\grader\CapabilityProbe.java",

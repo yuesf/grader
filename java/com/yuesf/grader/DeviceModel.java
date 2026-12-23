@@ -23,7 +23,7 @@ import java.util.Map;
  *
  * 通道形态（已实测，见 docs/端侧多模态接入-分析与开发交接.md）：
  *   - JSON-RPC 2.0 over HTTP，路径 /mcp；
- *   - 鉴权是 Authorization: Bearer &lt;key&gt;，key 由云端按「包名 + 证书 md5 + 设备账号」校验；
+ *   - 鉴权是 Authorization: Bearer &lt;key&gt;，key 是设备账号的 authtoken（见 §14.5.11）；
  *   - 工具集里有 image（使用图片分析），背后是端侧 Qwen3-VL（vision-chat-qnn-vlm）。
  *
  * 这个类只负责「识别」这一个环节：把试卷图片交给端侧模型，拿回与 Model.recognize 同样结构的
@@ -77,36 +77,31 @@ public class DeviceModel {
         lastDetail = "";
         lastStoreKey = db.deviceMcpKey();
         try {
-            // 第一步：握手换运行凭证（不需要预置密钥，靠 App 身份换）
-            CredentialProvider cp = credentialProvider;
-            if (cp != null && cp.runtimeId() != null && !cp.runtimeId().isEmpty()) {
-                // 第二步：带着运行凭证打 initialize，200 说明通道真的通了
-                HttpURLConnection c = open("");
-                Resp r = post(c, initBody(), authHeaders());
-                if (r.status == 200) {
-                    lastDetail = "已连接（握手凭证 " + cut(cp.runtimeId(), 12) + "… 生效）";
-                    return READY;
-                }
-                // 握手成功 = 身份被设备认可；但 8765 认的是「账号级 api key」，
-                // 那是阶跃云端登录态的凭据，不是握手能换到的 runtime_id。
-                lastDetail = "握手成功（身份已认可），但 8765 仍要「账号级 api key」"
-                        + "（HTTP " + r.status + "）。runtime_id 只是运行时身份标识，不是 Bearer。";
-                return DENIED;
-            }
-            // 握手没成，退回「手填 Bearer」的老路
+            lastStoreKey = db.deviceMcpKey();
+            // 优先用设备账号 token（AccountManager 弹出的授权页签发，见 §14.5.11）；
+            // 握手换来的 runtime_id 只是运行时身份标识，不是 8765 的 Bearer，只能兜底诊断。
             String key = db.deviceMcpKey();
             if (key != null && !key.trim().isEmpty()) {
                 HttpURLConnection c = open("");
-                Resp r = post(c, initBody(), bearer(key));
+                Resp r = post(c, initBody(), bearer(key.trim()));
                 if (r.status == 200) {
-                    lastDetail = "已连接（用手填的 Bearer）";
+                    lastDetail = "已连接（设备账号 token 生效，" + key.trim().length() + " 位）";
                     return READY;
                 }
-                lastDetail = "Bearer 被拒（HTTP " + r.status + "）：" + cut(r.body, 160);
+                lastDetail = "账号 token 被拒（HTTP " + r.status + "）：" + cut(r.body, 160);
                 return DENIED;
             }
-            lastDetail = "握手没通过，也没有可用的 Bearer。"
-                    + (cp == null ? "（未接入握手）" : cp.detail());
+            CredentialProvider cp = credentialProvider;
+            if (cp != null && cp.runtimeId() != null && !cp.runtimeId().isEmpty()) {
+                HttpURLConnection c = open("");
+                Resp r = post(c, initBody(), authHeaders());
+                lastDetail = "握手成功（身份已认可），但 8765 要设备账号 token，"
+                        + "runtime_id 不是 Bearer（HTTP " + r.status + "）。请点「申请设备账号授权」。";
+                return DENIED;
+            }
+            lastDetail = "还没有设备账号 token，也没有可用的握手凭证。"
+                    + (cp == null ? "（未接入握手）" : cp.detail())
+                    + " 请点「申请设备账号授权」。";
             return NO_KEY;
         } catch (Exception e) {
             lastDetail = "连不上设备 MCP 服务（" + HOST + ":" + PORT + "）：" + msg(e);
@@ -139,12 +134,12 @@ public class DeviceModel {
      * 端侧模型只吃整页图（它自己做不了切条），一次一张图，不并发。
      */
     public static JSONArray recognize(Store db, File img) throws Exception {
-        // 凭证：优先用握手换来的运行凭证，没有再用手填的 Bearer
-        CredentialProvider cp = credentialProvider;
-        if ((cp == null || cp.runtimeId() == null || cp.runtimeId().isEmpty())
-                && (db.deviceMcpKey() == null || db.deviceMcpKey().trim().isEmpty()))
-            throw new Exception("端侧识别没开：握手没通过，也没有可用的 Bearer 密钥。"
-                    + (cp == null ? "（未接入握手）" : cp.detail()));
+        // 凭证：8765 认设备账号 token（AccountAuth 申请，存 deviceMcpKey）
+        String key = db.deviceMcpKey();
+        if (key == null || key.trim().isEmpty())
+            throw new Exception("端侧识别没开：还没有设备账号 token。"
+                    + "请到「设置 → 端侧模型」点「申请设备账号授权」，点允许后再试。");
+        lastStoreKey = key.trim();
 
         Bitmap bm = BitmapFactory.decodeFile(img.getAbsolutePath());
         if (bm == null) throw new Exception("图片解码失败");
@@ -292,28 +287,24 @@ public class DeviceModel {
     }
 
     /**
-     * 鉴权头：优先用握手换来的运行凭证（runtime_id），没有就用手填的 Bearer。
-     * 阶跃 MCP 的完整头清单（反编译自 ability 1.5.1）：
-     *   Authorization / zy-nonce / zy-sign / zy-timestamp / zy-trace-id /
-     *   zy-app-id / zy-app-ver-code / zy-app-ver-name / zy-client-type /
-     *   zy-client-lang / zy-device-id / zy-device-model / zy-device-brand / zy-system-ver
-     * 其中 zy-sign 是 HMAC-SHA256 签名、zy-nonce 来自握手 —— 这部分需要 App 侧持有
-     * 阶跃下发的签名密钥才能算，目前先按最小可用集（Authorization + 运行凭证）试。
+     * 鉴权头：优先用设备账号 token（8765 的 Bearer，见 §14.5.11）；
+     * 没有账号 token 时才退回握手 runtime_id 做诊断。
      */
     static Map<String, String> authHeaders() {
         Map<String, String> h = new HashMap<String, String>();
+        String key = lastStoreKey;
+        if (key != null && !key.trim().isEmpty()) {
+            h.put("Authorization", "Bearer " + key.trim());
+            return h;
+        }
         CredentialProvider cp = credentialProvider;
         String rid = cp == null ? "" : cp.runtimeId();
         if (rid != null && !rid.isEmpty()) {
-            // 握手凭证：runtime_id 既是运行时身份，也可能就是 Bearer 本身
             h.put("Authorization", "Bearer " + rid);
             h.put("zy-app-id", rid);
             h.put("X-Runtime-Id", rid);
             h.put("zy-client-type", "android");
             h.put("zy-timestamp", String.valueOf(System.currentTimeMillis()));
-        } else {
-            String key = lastStoreKey;
-            if (key != null && !key.isEmpty()) h.put("Authorization", "Bearer " + key);
         }
         return h;
     }
@@ -416,7 +407,7 @@ public class DeviceModel {
         return t.length() <= n ? t : t.substring(0, n) + "…";
     }
 
-    static String msg(Exception e) {
+    static String msg(Throwable e) {
         String m = e.getMessage();
         return (m == null || m.isEmpty()) ? e.getClass().getSimpleName() : m;
     }

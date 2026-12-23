@@ -1464,8 +1464,8 @@ public class MainActivity extends Activity implements Overlay.Listener {
         LinearLayout dc = card();
         dc.addView(tv("端侧模型", 15, C_TXT, true));
         dc.addView(tv("端侧模型只承担「识别」这一环，求解与判分仍走云端。"
-                + "通道是手机本地的 MCP 服务（127.0.0.1:8765/mcp），密钥由手机「AI 空间 → 连接外部 Agent → 扫码」签发，"
-                + "且绑定本 App 的包名与签名证书 —— 换签名就失效。", 12, C_SUB, false));
+                + "通道是手机本地的 MCP 服务（127.0.0.1:8765/mcp）；Bearer 需经云端 verify 登记，"
+                + "账号 OAuth token 不适用。点「申请设备账号授权」可自助取账号 token 做诊断，token 只存本机。", 12, C_SUB, false));
 
         dc.addView(label("识别引擎"));
         LinearLayout drow = new LinearLayout(this);
@@ -1484,8 +1484,37 @@ public class MainActivity extends Activity implements Overlay.Listener {
         }
         dc.addView(drow);
 
-        final EditText dkey = field("端侧 Bearer 密钥（没签发就留空）", db.deviceMcpKey(), true);
+        final EditText dkey = field("端侧 Bearer 密钥（可点上方授权自动获取）", db.deviceMcpKey(), true);
         dc.addView(dkey);
+
+        TextView dauth = button("申请设备账号授权", C_BRAND, Color.WHITE, true);
+        LinearLayout.LayoutParams dap = new LinearLayout.LayoutParams(-1, -2);
+        dap.topMargin = dp(10);
+        dauth.setLayoutParams(dap);
+        dauth.setOnClickListener(v -> {
+            toast("正在调起系统账号授权…");
+            AccountAuth.request(this, (token, detail) -> {
+                if (token == null || token.trim().isEmpty()) {
+                    dialog("设备账号授权", detail);
+                    return;
+                }
+                db.setDeviceMcpKey(token.trim());
+                dkey.setText(token.trim());
+                toast("已拿到账号 token，正在验证 8765…");
+                new Thread(() -> {
+                    String verify = AccountAuth.verify8765(token.trim());
+                    try {
+                        java.io.File dir = android.os.Environment.getExternalStoragePublicDirectory("Download");
+                        java.io.FileWriter fw = new java.io.FileWriter(new java.io.File(dir, "grader-mcp-probe.txt"), true);
+                        fw.write("=== " + new java.util.Date() + " ===\n" + detail + "\n" + verify + "\n");
+                        fw.close();
+                    } catch (Exception ignored) { }
+                    final String rep = detail + "\n\n" + verify;
+                    runOnUiThread(() -> dialog("8765 MCP 验证", rep));
+                }).start();
+            });
+        });
+        dc.addView(dauth);
 
         TextView dsave = button("保存端侧密钥", 0, C_BRAND, false);
         dsave.setBackground(bg(C_CARD, C_BRAND, 10));
